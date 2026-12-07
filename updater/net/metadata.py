@@ -210,10 +210,10 @@ async def _fetch_asset_version(
 ) -> tuple[str | None, str | None]:
     """Return ``(assetver, cdn_app_version)`` for Nuverse regions.
 
-    ``APP_VERSION_OVERRIDE`` pins the CDN stream. Otherwise the newest stream
-    that exists at or below the live ``appVersion`` is used: a ``404`` means that
-    stream was never published, so the next older candidate is tried, while any
-    other status is a real failure and is raised.
+    ``APP_VERSION_OVERRIDE`` pins the CDN stream. Otherwise the newest ``X.Y.0``
+    stream that exists at or below the live ``appVersion`` is used: a ``404``
+    means that stream was never published, so the next older minor is tried,
+    while any other status is a real failure and is raised.
     """
     if config.REGION not in NUVERSE_REGIONS:
         return None, None

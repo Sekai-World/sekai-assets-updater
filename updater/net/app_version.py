@@ -1,8 +1,8 @@
 """CDN stream selection for Nuverse regions.
 
 Nuverse CDNs key their asset streams by an ``appVersion`` path component, but
-publish a stream only for some app releases (for example only ``6.4.0`` while
-the live app reports ``6.4.1``). Every stream restarts its own ``assetver``
+publish a stream only at ``X.Y.0`` app releases (for example only ``6.4.0``
+while the live app reports ``6.4.1``). Every stream restarts its own ``assetver``
 counter, so the wrong stream silently serves frozen or stale metadata.
 """
 
@@ -21,17 +21,17 @@ def parse_version(version: str) -> tuple[int, ...] | None:
 def stream_candidates(app_version: str) -> list[str]:
     """Return CDN stream versions that may serve ``app_version``, newest first.
 
-    Same-minor patch levels come first, then ``X.Y.0`` of every earlier minor.
-    Observed streams are only published at ``X.Y.0`` boundaries.
+    Streams are published only at ``X.Y.0`` boundaries and clients keep using
+    the boundary stream across patch releases, so the patch level is ignored:
+    the ``X.Y.0`` of the live minor comes first, then ``X.Y.0`` of each earlier
+    minor. Anything that is not a plain ``X.Y.Z`` version is used verbatim.
     """
     version = app_version.strip()
     parsed = parse_version(version)
     if parsed is None or len(parsed) != 3:
         return [version]
-    major, minor, patch = parsed
-    candidates = [f"{major}.{minor}.{level}" for level in range(patch, -1, -1)]
-    candidates.extend(f"{major}.{earlier}.0" for earlier in range(minor - 1, -1, -1))
-    return candidates
+    major, minor, _patch = parsed
+    return [f"{major}.{level}.0" for level in range(minor, -1, -1)]
 
 
 def get_cdn_app_version(config: Any, game_version_json: Mapping[str, Any]) -> str | None:

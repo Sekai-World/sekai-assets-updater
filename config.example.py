@@ -178,8 +178,9 @@ GAME_VERSION_URL = None
 # URL for fetching assetver (nuverse servers)
 ASSET_VER_URL = None
 # Optional pin for the {appVersion} URL component (nuverse servers). Leave None so
-# the newest CDN stream published at or below the live appVersion is used; a
-# stale pin silently freezes the region on an old stream.
+# the newest X.Y.0 CDN stream published at or below the live appVersion is used
+# (patch releases share the X.Y.0 stream); a stale pin silently freezes the region
+# on an old stream.
 APP_VERSION_OVERRIDE = None
 # URL for fetching asset bundle info
 ASSET_BUNDLE_INFO_URL = None

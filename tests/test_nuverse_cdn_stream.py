@@ -111,15 +111,15 @@ def _fetch(config):
 @pytest.mark.parametrize(
     ("app_version", "expected"),
     [
-        ("6.4.1", ["6.4.1", "6.4.0", "6.3.0", "6.2.0", "6.1.0", "6.0.0"]),
+        ("6.4.1", ["6.4.0", "6.3.0", "6.2.0", "6.1.0", "6.0.0"]),
         ("6.0.0", ["6.0.0"]),
         ("6.4.0", ["6.4.0", "6.3.0", "6.2.0", "6.1.0", "6.0.0"]),
-        (" 6.1.2 ", ["6.1.2", "6.1.1", "6.1.0", "6.0.0"]),
+        (" 6.1.2 ", ["6.1.0", "6.0.0"]),
         ("6.4", ["6.4"]),
         ("6.4.x", ["6.4.x"]),
     ],
 )
-def test_stream_candidates_descend_to_published_boundaries(app_version, expected):
+def test_stream_candidates_ignore_the_patch_level_and_descend_by_minor(app_version, expected):
     assert stream_candidates(app_version) == expected
 
 
@@ -130,7 +130,7 @@ def test_get_cdn_app_version_prefers_pin_then_stream_then_live():
     assert get_cdn_app_version(SimpleNamespace(), {"appVersion": "6.4.1"}) == "6.4.1"
 
 
-def test_unpublished_live_version_resolves_to_older_stream(cdn):
+def test_patch_release_uses_the_minor_boundary_stream_without_probing_the_patch(cdn):
     _live(cdn, "6.4.1")
     _publish(cdn, "6.4.0", 26)
 
@@ -141,9 +141,22 @@ def test_unpublished_live_version_resolves_to_older_stream(cdn):
     assert result.game_version_json[CDN_APP_VERSION_KEY] == "6.4.0"
     assert cdn.requested == [
         "https://meta.test/versions.json",
-        "https://cdn.test/6.4.1/version",
         "https://cdn.test/6.4.0/version",
         "https://cdn.test/6.4.0/ios26/info",
+    ]
+
+
+def test_unpublished_minor_resolves_to_the_previous_minor_stream(cdn):
+    _live(cdn, "6.5.0")
+    _publish(cdn, "6.4.0", 26)
+
+    result = _fetch(_config())
+
+    assert result.asset_ver == "26"
+    assert result.game_version_json[CDN_APP_VERSION_KEY] == "6.4.0"
+    assert cdn.requested[1:3] == [
+        "https://cdn.test/6.5.0/version",
+        "https://cdn.test/6.4.0/version",
     ]
 
 
@@ -167,12 +180,12 @@ def test_pin_is_used_verbatim_without_probing(cdn):
 
     assert result.asset_ver == "36"
     assert result.game_version_json[CDN_APP_VERSION_KEY] == "6.0.0"
-    assert "https://cdn.test/6.4.1/version" not in cdn.requested
+    assert "https://cdn.test/6.4.0/version" not in cdn.requested
 
 
 def test_non_404_status_is_an_error_not_a_reason_to_try_older_streams(cdn):
-    _live(cdn, "6.4.1")
-    cdn.table["https://cdn.test/6.4.1/version"] = _Response(status=503)
+    _live(cdn, "6.5.0")
+    cdn.table["https://cdn.test/6.5.0/version"] = _Response(status=503)
     _publish(cdn, "6.4.0", 26)
     config = _config()
 
@@ -186,7 +199,7 @@ def test_no_published_stream_lists_what_was_tried(cdn):
     _live(cdn, "6.1.1")
     config = _config()
 
-    with pytest.raises(RuntimeError, match=r"no CDN stream among: 6\.1\.1, 6\.1\.0, 6\.0\.0"):
+    with pytest.raises(RuntimeError, match=r"no CDN stream among: 6\.1\.0, 6\.0\.0"):
         _fetch(config)
 
 
