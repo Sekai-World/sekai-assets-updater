@@ -174,18 +174,20 @@ def test_non_404_status_is_an_error_not_a_reason_to_try_older_streams(cdn):
     _live(cdn, "6.4.1")
     cdn.table["https://cdn.test/6.4.1/version"] = _Response(status=503)
     _publish(cdn, "6.4.0", 26)
+    config = _config()
 
     with pytest.raises(RuntimeError, match=r"Failed to fetch asset version"):
-        _fetch(_config())
+        _fetch(config)
 
     assert "https://cdn.test/6.4.0/version" not in cdn.requested
 
 
 def test_no_published_stream_lists_what_was_tried(cdn):
     _live(cdn, "6.1.1")
+    config = _config()
 
     with pytest.raises(RuntimeError, match=r"no CDN stream among: 6\.1\.1, 6\.1\.0, 6\.0\.0"):
-        _fetch(_config())
+        _fetch(config)
 
 
 def test_non_nuverse_region_resolves_no_stream(cdn):
@@ -198,8 +200,10 @@ def test_non_nuverse_region_resolves_no_stream(cdn):
 
 
 def test_missing_app_version_without_pin_is_a_clear_error(cdn):
+    request = metadata._fetch_asset_version(_config(), {}, {"appVersion": ""})
+
     with pytest.raises(ValueError, match=r"appVersion must be set"):
-        asyncio.run(metadata._fetch_asset_version(_config(), {}, {"appVersion": ""}))
+        asyncio.run(request)
 
     assert cdn.requested == []
 
@@ -222,8 +226,10 @@ def test_cached_stream_blocks_downgrade_but_pin_overrides(cdn, tmp_path: Path):
     _live(cdn, "6.4.1")
     _publish(cdn, "6.0.0", 36)  # 6.4.0 vanished: only the frozen stream answers
 
+    config = _config(GAME_VERSION_JSON_CACHE_PATH=cache)
+
     with pytest.raises(RuntimeError, match=r"refusing to downgrade"):
-        _fetch(_config(GAME_VERSION_JSON_CACHE_PATH=cache))
+        _fetch(config)
 
     result = _fetch(_config(GAME_VERSION_JSON_CACHE_PATH=cache, APP_VERSION_OVERRIDE="6.0.0"))
     assert result.game_version_json[CDN_APP_VERSION_KEY] == "6.0.0"
