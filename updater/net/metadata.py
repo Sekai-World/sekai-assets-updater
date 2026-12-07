@@ -9,10 +9,22 @@ import aiohttp
 from updater.constants import NUVERSE_REGIONS
 from updater.crypto import unpack
 from updater.model import ConfigLike
+from updater.net.app_version import (
+    CDN_APP_VERSION_KEY,
+    ensure_stream_not_older,
+    get_cdn_app_version,
+    stream_candidates,
+)
 from updater.net.cookies import refresh_cookie
 from updater.net.http import build_metadata_headers, get_http_session_options
 from updater.net.urls import format_url_template
 from updater.sanitize import sanitize_headers, sanitize_url
+from updater.state import (
+    StateNotFoundError,
+    StatePersistenceError,
+    StateValidationError,
+    load_game_version,
+)
 
 logger = logging.getLogger("asset_updater")
 
@@ -195,27 +207,54 @@ async def _fetch_asset_version(
     config: ConfigLike,
     headers: Dict[str, str],
     game_version_json: Dict[str, Any],
-) -> str | None:
+) -> tuple[str | None, str | None]:
+    """Return ``(assetver, cdn_app_version)`` for Nuverse regions.
+
+    ``APP_VERSION_OVERRIDE`` pins the CDN stream. Otherwise the newest ``X.Y.0``
+    stream that exists at or below the live ``appVersion`` is used: a ``404``
+    means that stream was never published, so the next older minor is tried,
+    while any other status is a real failure and is raised.
+    """
     if config.REGION not in NUVERSE_REGIONS:
-        return None
+        return None, None
     if not config.ASSET_VER_URL:
         raise ValueError("ASSET_VER_URL is not set in the config")
 
-    asset_ver_url = format_url_template(
-        config.ASSET_VER_URL,
-        appVersion=(
-            getattr(config, "APP_VERSION_OVERRIDE", None) or game_version_json.get("appVersion")
-        ),
-    )
-    async with (
-        aiohttp.ClientSession(**get_http_session_options(config)) as session,
-        _safe_http_request(
-            session, asset_ver_url, headers, "Failed to fetch asset version"
-        ) as response,
-    ):
-        if response.status != 200:
-            raise RuntimeError(f"Failed to fetch asset version from {sanitize_url(asset_ver_url)}")
-        return (await response.read()).decode()
+    pinned = getattr(config, "APP_VERSION_OVERRIDE", None)
+    app_version = game_version_json.get("appVersion")
+    if pinned:
+        candidates = [pinned]
+    elif app_version:
+        candidates = stream_candidates(app_version)
+    else:
+        raise ValueError("appVersion must be set in game version json or config")
+
+    async with aiohttp.ClientSession(**get_http_session_options(config)) as session:
+        for index, candidate in enumerate(candidates):
+            asset_ver_url = format_url_template(config.ASSET_VER_URL, appVersion=candidate)
+            async with _safe_http_request(
+                session, asset_ver_url, headers, "Failed to fetch asset version"
+            ) as response:
+                if response.status == 200:
+                    return (await response.read()).decode(), candidate
+                if response.status == 404 and index < len(candidates) - 1:
+                    continue
+                detail = f" (no CDN stream among: {', '.join(candidates)})" if index else ""
+                raise RuntimeError(
+                    f"Failed to fetch asset version from {sanitize_url(asset_ver_url)}{detail}"
+                )
+    raise AssertionError("candidates is never empty")  # pragma: no cover
+
+
+def _previous_cdn_app_version(config: ConfigLike) -> str | None:
+    path = getattr(config, "GAME_VERSION_JSON_CACHE_PATH", None)
+    if not path:
+        return None
+    try:
+        previous = load_game_version(path).get(CDN_APP_VERSION_KEY)
+    except (StateNotFoundError, StatePersistenceError, StateValidationError):
+        return None
+    return previous if isinstance(previous, str) else None
 
 
 async def _fetch_asset_bundle_metadata(
@@ -231,9 +270,7 @@ async def _fetch_asset_bundle_metadata(
     if config.REGION in NUVERSE_REGIONS:
         asset_bundle_info_url = format_url_template(
             config.ASSET_BUNDLE_INFO_URL,
-            appVersion=(
-                getattr(config, "APP_VERSION_OVERRIDE", None) or game_version_json.get("appVersion")
-            ),
+            appVersion=get_cdn_app_version(config, game_version_json),
             assetVer=asset_ver,
         )
     else:
@@ -289,7 +326,17 @@ async def fetch_asset_bundle_info(
     )
 
     assetbundle_host_hash = await _fetch_assetbundle_host_hash(config, headers, game_version_json)
-    asset_ver = await _fetch_asset_version(config, headers, game_version_json)
+    asset_ver, cdn_app_version = await _fetch_asset_version(config, headers, game_version_json)
+    if cdn_app_version is not None:
+        if not getattr(config, "APP_VERSION_OVERRIDE", None):
+            ensure_stream_not_older(_previous_cdn_app_version(config), cdn_app_version)
+        game_version_json = {**game_version_json, CDN_APP_VERSION_KEY: cdn_app_version}
+        logger.info(
+            "RUN | action=cdn_stream_resolved | app_version=%s | cdn_app_version=%s | pinned=%s",
+            game_version_json["appVersion"],
+            cdn_app_version,
+            bool(getattr(config, "APP_VERSION_OVERRIDE", None)),
+        )
     asset_bundle_info = await _fetch_asset_bundle_metadata(
         config,
         headers,

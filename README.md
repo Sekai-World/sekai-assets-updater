@@ -86,6 +86,13 @@ Important fields:
 - `GAME_COOKIE_URL` if the server requires cookies
 - `GAME_VERSION_URL`
 - `ASSET_VER_URL` for Nuverse regions
+- `APP_VERSION_OVERRIDE` (optional, Nuverse): pins the CDN stream used for `{appVersion}`
+  in the asset URLs. Leave it unset: Nuverse CDNs publish a stream only at `X.Y.0` app
+  releases (each with its own `assetver` counter) and clients keep using it across patch
+  releases, so the updater ignores the patch level and uses the newest `X.Y.0` stream that
+  answers at or below the live `appVersion` (live `6.4.1` resolves to `6.4.0`), records it
+  as `cdnAppVersion` in the cached version JSON, and refuses to move to an older stream
+  than the last run.
 - `ASSET_BUNDLE_INFO_URL`
 - `ASSET_BUNDLE_URL`
 - `MIN_FREE_DISK_BYTES`: minimum free disk space to keep before a new download starts
