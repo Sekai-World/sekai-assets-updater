@@ -24,6 +24,9 @@ from updater.extract.glb import (
 from updater.extract.glb.math3d import IDENTITY4, compose_trs, invert_mat4, multiply_mat4
 from updater.extract.glb.skin import (
     BindingSkinWeightsProvider,
+    Skeleton,
+    SkinDiagnostic,
+    SkinJoint,
     SkinWeights,
     _decode_skin_streams,
     _SingularJointMatrixError,
@@ -670,3 +673,244 @@ def test_real_character_skeleton_resolves_when_env_set() -> None:
             product = multiply_mat4(joint.world_matrix, joint.inverse_bind_matrix)
             for got, want in zip(product, IDENTITY4, strict=True):
                 assert abs(got - want) < 1e-6
+
+
+class _RecordingSkinScene:
+    """Records the GlbScene skin calls made by ``_attach_skins``."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+
+    def add_inverse_bind_matrices(self, matrices):
+        self.calls.append(("ibm", matrices))
+        return 70
+
+    def add_skin(self, joints, inverse_binds):
+        self.calls.append(("skin", joints, inverse_binds))
+        return 71
+
+    def add_vertex_skin_data(self, joints, weights):
+        self.calls.append(("vertex", joints, weights))
+        return 72, 73
+
+    def attach_skin_to_node(self, *args):
+        self.calls.append(("attach", *args))
+
+
+class _FixedSkinProvider:
+    def __init__(self, result) -> None:
+        self.result = result
+
+    def skin_weights(self, node, scene_nodes):
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+def _attach_skins_case(result, *, joints=None, source_indices=(0,), source_count=1):
+    from updater.extract.glb.export import _attach_skins, _NodeRef
+
+    if joints is None:
+        joints = (SkinJoint((0, 1), "hip", IDENTITY4, IDENTITY4),)
+    if not isinstance(result, Exception) and result.skeleton is None:
+        result = SkinWeights(
+            skeleton=Skeleton(joints=joints),
+            vertex_joints=result.vertex_joints,
+            vertex_weights=result.vertex_weights,
+            diagnostics=result.diagnostics,
+        )
+    identity = _NodeRef(0, 5)
+    node_index = {_NodeRef(0, 1): 0, identity: 1}
+    scene = _RecordingSkinScene()
+    mappings, diagnostics = _attach_skins(
+        scene,
+        _FixedSkinProvider(result),
+        [],
+        [(object(), identity, 3, list(source_indices), source_count)],
+        node_index,
+        {0: "bundle-a"},
+    )
+    return identity, scene, mappings, diagnostics
+
+
+def _skin_result(vertex_joints=None, vertex_weights=None, diagnostics=()):
+    return SimpleNamespace(
+        skeleton=None,
+        vertex_joints=vertex_joints,
+        vertex_weights=vertex_weights,
+        diagnostics=diagnostics,
+    )
+
+
+_SKIN_SOURCE = {"bundle_name": "bundle-a", "file_index": 0, "path_id": 5}
+
+
+def _skin_mapping(*, joints=1, weights_available=True, skin_attached=False):
+    return {
+        "bundle_name": "bundle-a",
+        "file_index": 0,
+        "path_id": 5,
+        "gltf_node": 1,
+        "gltf_mesh": 3,
+        "joints": joints,
+        "weights_available": weights_available,
+        "skin_attached": skin_attached,
+    }
+
+
+def test_attach_skins_records_provider_failure_without_mapping() -> None:
+    identity, scene, mappings, diagnostics = _attach_skins_case(ValueError("boom"))
+
+    assert mappings == []
+    assert diagnostics == [
+        {
+            "code": DIAG_MISSING_TARGET,
+            "message": f"renderer {identity} skeleton failed: boom",
+            "severity": "error",
+            "source": _SKIN_SOURCE,
+        }
+    ]
+    assert scene.calls == []
+
+
+def test_attach_skins_adds_unavailable_error_only_without_provider_error() -> None:
+    warning = SkinDiagnostic("warn-code", "just a warning", "warning")
+    identity, scene, mappings, diagnostics = _attach_skins_case(
+        _skin_result(diagnostics=(warning,))
+    )
+
+    assert mappings == [_skin_mapping(weights_available=False)]
+    assert diagnostics == [
+        {
+            "code": "warn-code",
+            "message": "just a warning",
+            "severity": "warning",
+            "source": _SKIN_SOURCE,
+        },
+        {
+            "code": DIAG_SKIN_WEIGHTS_UNAVAILABLE,
+            "message": (
+                f"renderer {identity} has bone references but the provider returned "
+                "no required skin weights"
+            ),
+            "severity": "error",
+            "source": _SKIN_SOURCE,
+        },
+    ]
+    assert scene.calls == []
+
+    error = SkinDiagnostic("err-code", "provider error", "error")
+    _identity, scene, mappings, diagnostics = _attach_skins_case(_skin_result(diagnostics=(error,)))
+
+    assert mappings == [_skin_mapping(weights_available=False)]
+    assert diagnostics == [
+        {
+            "code": "err-code",
+            "message": "provider error",
+            "severity": "error",
+            "source": _SKIN_SOURCE,
+        }
+    ]
+    assert scene.calls == []
+
+
+_ONE_ROW = (((0, 0, 0, 0),), ((1.0, 0.0, 0.0, 0.0),))
+
+
+@pytest.mark.parametrize(
+    ("rows", "kwargs", "message"),
+    [
+        (
+            _ONE_ROW,
+            {"joints": (SkinJoint((9, 9), "outside", IDENTITY4, IDENTITY4),)},
+            "{identity}: 1 joints outside the exported subtree; no skin attached",
+        ),
+        (
+            _ONE_ROW,
+            {"source_count": 2},
+            "{identity}: weight count does not match the native mesh's 2 vertices; "
+            "no skin attached",
+        ),
+        (
+            (((0, 0, 0, 0),), ()),
+            {},
+            "{identity}: weight count does not match the native mesh's 1 vertices; "
+            "no skin attached",
+        ),
+        (_ONE_ROW, {"joints": ()}, "{identity}: skeleton has no joints; no skin attached"),
+        (
+            _ONE_ROW,
+            {"source_indices": (0, 1)},
+            "{identity}: mesh vertex remap is out of range; no skin attached",
+        ),
+        (
+            _ONE_ROW,
+            {"source_indices": (-1,)},
+            "{identity}: mesh vertex remap is out of range; no skin attached",
+        ),
+        *[
+            (
+                (joints_rows, weights_rows),
+                {},
+                "{identity}: invalid vertex joint/weight values; no skin attached",
+            )
+            for joints_rows, weights_rows in [
+                (((0, 0, 0, 0),), (("x", 0.0, 0.0, 0.0),)),
+                (((0, 0, 0, 0),), ((None, 0.0, 0.0, 0.0),)),
+                (((0, 0, 0),), ((1.0, 0.0, 0.0, 0.0),)),
+                (((1, 0, 0, 0),), ((1.0, 0.0, 0.0, 0.0),)),
+                (((-1, 0, 0, 0),), ((1.0, 0.0, 0.0, 0.0),)),
+                (((0.0, 0, 0, 0),), ((1.0, 0.0, 0.0, 0.0),)),
+                (((0, 0, 0, 0),), ((1.0, 0.0, 0.0),)),
+                (((0, 0, 0, 0),), ((float("nan"), 0.0, 0.0, 0.0),)),
+                (((0, 0, 0, 0),), ((1.0, -0.5, 0.0, 0.0),)),
+            ]
+        ],
+    ],
+)
+def test_attach_skins_rejects_unattachable_weights(rows, kwargs, message) -> None:
+    identity, scene, mappings, diagnostics = _attach_skins_case(
+        _skin_result(vertex_joints=rows[0], vertex_weights=rows[1]), **kwargs
+    )
+
+    joints = kwargs.get("joints")
+    assert mappings == [_skin_mapping(joints=1 if joints is None else len(joints))]
+    assert diagnostics == [
+        {
+            "code": DIAG_MISSING_TARGET,
+            "message": "renderer " + message.format(identity=identity),
+            "severity": "error",
+            "source": _SKIN_SOURCE,
+        }
+    ]
+    assert scene.calls == []
+
+
+def test_attach_skins_remaps_rows_and_attaches_skin() -> None:
+    joints = (
+        SkinJoint((0, 1), "hip", IDENTITY4, IDENTITY4),
+        SkinJoint((0, 5), "self", IDENTITY4, tuple(2.0 * value for value in IDENTITY4)),
+    )
+    _identity, scene, mappings, diagnostics = _attach_skins_case(
+        _skin_result(
+            vertex_joints=((0, 1, 0, 0), (1, 0, 0, 0)),
+            vertex_weights=((0.25, 0.75, 0.0, 0.0), (1, 0, 0, 0)),
+        ),
+        joints=joints,
+        source_indices=(1, 0, 1),
+        source_count=2,
+    )
+
+    assert diagnostics == []
+    assert mappings == [_skin_mapping(joints=2, skin_attached=True)]
+    assert scene.calls == [
+        ("ibm", [IDENTITY4, tuple(2.0 * value for value in IDENTITY4)]),
+        ("skin", [0, 1], 70),
+        (
+            "vertex",
+            [(1, 0, 0, 0), (0, 1, 0, 0), (1, 0, 0, 0)],
+            [(1.0, 0.0, 0.0, 0.0), (0.25, 0.75, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)],
+        ),
+        ("attach", 1, 3, 71, 72, 73),
+    ]
+    assert all(type(value) is float for row in scene.calls[2][2] for value in row)

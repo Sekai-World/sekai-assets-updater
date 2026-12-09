@@ -32,7 +32,12 @@ from updater.extract.glb.gltf_writer import GlbScene, content_hash, validate_glb
 from updater.extract.glb.materials import convert_material
 from updater.extract.glb.math3d import mirror_position as _mirror_position
 from updater.extract.glb.math3d import mirror_rotation as _mirror_rotation
-from updater.extract.glb.skin import BindingSkinWeightsProvider, SkinWeightsProvider
+from updater.extract.glb.skin import (
+    BindingSkinWeightsProvider,
+    Skeleton,
+    SkinWeights,
+    SkinWeightsProvider,
+)
 from updater.unity_rs_adapter import UnityRsEnvironment
 
 GENERATOR = "sekai-assets-updater glb-export/1"
@@ -229,6 +234,32 @@ def _native_attribute(
     return rows
 
 
+def _native_submesh_indices(submesh_index: int, submesh: Any, vertex_count: int) -> list[int]:
+    index_count = submesh.index_count
+    if not isinstance(index_count, int) or index_count < 0 or index_count % 3:
+        raise ValueError(
+            f"native mesh submesh {submesh_index} index_count must be a non-negative "
+            "triangle-list length"
+        )
+    raw_indices = submesh.indices
+    if not isinstance(raw_indices, (bytes, bytearray, memoryview)):
+        raise ValueError(f"native mesh submesh {submesh_index} indices must be bytes")
+    raw_indices = bytes(raw_indices)
+    if len(raw_indices) != index_count * 4:
+        raise ValueError(
+            f"native mesh submesh {submesh_index} index byte length "
+            f"{len(raw_indices)} does not match index_count {index_count}"
+        )
+    native_indices = [values[0] for values in struct.iter_unpack("<I", raw_indices)]
+    if any(index >= vertex_count for index in native_indices):
+        raise ValueError(f"native mesh submesh {submesh_index} index exceeds vertex_count")
+    indices: list[int] = []
+    for offset in range(0, len(native_indices), 3):
+        a, b, c = native_indices[offset : offset + 3]
+        indices.extend((a, c, b))
+    return indices
+
+
 def _parse_native_mesh(mesh: Any) -> dict[str, Any]:
     """Convert unity-rs native vertex channels and submeshes to GLB space."""
 
@@ -262,28 +293,7 @@ def _parse_native_mesh(mesh: Any) -> dict[str, Any]:
         raise ValueError("native mesh has no submeshes")
     primitives: list[dict[str, Any]] = []
     for submesh_index, submesh in enumerate(native_submeshes):
-        index_count = submesh.index_count
-        if not isinstance(index_count, int) or index_count < 0 or index_count % 3:
-            raise ValueError(
-                f"native mesh submesh {submesh_index} index_count must be a non-negative "
-                "triangle-list length"
-            )
-        raw_indices = submesh.indices
-        if not isinstance(raw_indices, (bytes, bytearray, memoryview)):
-            raise ValueError(f"native mesh submesh {submesh_index} indices must be bytes")
-        raw_indices = bytes(raw_indices)
-        if len(raw_indices) != index_count * 4:
-            raise ValueError(
-                f"native mesh submesh {submesh_index} index byte length "
-                f"{len(raw_indices)} does not match index_count {index_count}"
-            )
-        native_indices = [values[0] for values in struct.iter_unpack("<I", raw_indices)]
-        if any(index >= vertex_count for index in native_indices):
-            raise ValueError(f"native mesh submesh {submesh_index} index exceeds vertex_count")
-        indices: list[int] = []
-        for offset in range(0, len(native_indices), 3):
-            a, b, c = native_indices[offset : offset + 3]
-            indices.extend((a, c, b))
+        indices = _native_submesh_indices(submesh_index, submesh, vertex_count)
         primitives.append({"indices": indices})
 
     return {
@@ -600,6 +610,116 @@ def export_root_glb(
     return GlbExport(glb_bytes=glb_bytes, manifest=manifest, fbx_diagnostic=fbx_bytes)
 
 
+def _record_provider_skin_diagnostics(
+    diagnostics: list[dict[str, Any]],
+    identity: _NodeRef,
+    weights: SkinWeights,
+    identity_to_bundle: dict[int, str],
+) -> Skeleton:
+    for diagnostic in weights.diagnostics:
+        diagnostics.append(
+            {
+                "code": diagnostic.code,
+                "message": diagnostic.message,
+                "severity": diagnostic.severity,
+                "source": _diagnostic_source(identity, identity_to_bundle),
+            }
+        )
+    skeleton = weights.skeleton
+    if not weights.weights_available and not any(
+        diagnostic.severity == "error" for diagnostic in weights.diagnostics
+    ):
+        diagnostics.append(
+            {
+                "code": DIAG_SKIN_WEIGHTS_UNAVAILABLE,
+                "message": (
+                    f"renderer {identity} has bone references but the provider returned "
+                    "no required skin weights"
+                ),
+                "severity": "error",
+                "source": _diagnostic_source(identity, identity_to_bundle),
+            }
+        )
+    return skeleton
+
+
+def _check_skin_rows(
+    identity: _NodeRef,
+    weights: SkinWeights,
+    skeleton: Skeleton,
+    node_index: dict[_NodeRef, int],
+    source_vertex_indices: list[int],
+    source_vertex_count: int,
+) -> (
+    str
+    | tuple[
+        tuple[tuple[int, int, int, int], ...],
+        tuple[tuple[float, float, float, float], ...],
+    ]
+):
+    """Return the no-skin reason, or the provider's joint/weight rows when attachable."""
+
+    missing = [joint for joint in skeleton.joints if _NodeRef(*joint.identity) not in node_index]
+    if missing:
+        return (
+            f"renderer {identity}: {len(missing)} joints outside the"
+            " exported subtree; no skin attached"
+        )
+    if (
+        weights.vertex_joints is None
+        or weights.vertex_weights is None
+        or len(weights.vertex_joints) != source_vertex_count
+        or len(weights.vertex_joints) != len(weights.vertex_weights)
+    ):
+        return (
+            f"renderer {identity}: weight count does not match the native"
+            f" mesh's {source_vertex_count} vertices; no skin attached"
+        )
+    if not skeleton.joints:
+        return f"renderer {identity}: skeleton has no joints; no skin attached"
+    if any(
+        source_index < 0 or source_index >= source_vertex_count
+        for source_index in source_vertex_indices
+    ):
+        return f"renderer {identity}: mesh vertex remap is out of range; no skin attached"
+    return weights.vertex_joints, weights.vertex_weights
+
+
+def _remap_skin_rows(
+    vertex_joints: tuple[tuple[int, int, int, int], ...],
+    vertex_weights: tuple[tuple[float, float, float, float], ...],
+    skeleton: Skeleton,
+    source_vertex_indices: list[int],
+) -> tuple[list[tuple[int, int, int, int]], list[tuple[float, float, float, float]]] | None:
+    """Remap rows onto the exported vertices; ``None`` when any row is invalid."""
+
+    remapped_joints: list[tuple[int, int, int, int]] = []
+    remapped_weights: list[tuple[float, float, float, float]] = []
+    for source_index in source_vertex_indices:
+        joints_row = vertex_joints[source_index]
+        weights_row = vertex_weights[source_index]
+        try:
+            converted_weights = tuple(float(weight) for weight in weights_row)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if (
+            len(joints_row) != 4
+            or any(
+                not isinstance(joint, int)
+                or joint < 0
+                or joint >= len(skeleton.joints)
+                or joint > 65535
+                for joint in joints_row
+            )
+            or len(converted_weights) != 4
+            or any(not math.isfinite(weight) or weight < 0 for weight in converted_weights)
+        ):
+            return None
+        remapped_joints.append(tuple(joints_row))
+        remapped_weights.append(converted_weights)
+    return remapped_joints, remapped_weights
+
+
 def _attach_skins(
     scene: GlbScene,
     provider: SkinWeightsProvider,
@@ -634,30 +754,9 @@ def _attach_skins(
                 }
             )
             continue
-        for diagnostic in weights.diagnostics:
-            diagnostics.append(
-                {
-                    "code": diagnostic.code,
-                    "message": diagnostic.message,
-                    "severity": diagnostic.severity,
-                    "source": _diagnostic_source(identity, identity_to_bundle),
-                }
-            )
-        skeleton = weights.skeleton
-        if not weights.weights_available and not any(
-            diagnostic.severity == "error" for diagnostic in weights.diagnostics
-        ):
-            diagnostics.append(
-                {
-                    "code": DIAG_SKIN_WEIGHTS_UNAVAILABLE,
-                    "message": (
-                        f"renderer {identity} has bone references but the provider returned "
-                        "no required skin weights"
-                    ),
-                    "severity": "error",
-                    "source": _diagnostic_source(identity, identity_to_bundle),
-                }
-            )
+        skeleton = _record_provider_skin_diagnostics(
+            diagnostics, identity, weights, identity_to_bundle
+        )
         mapping: dict[str, Any] = {
             "bundle_name": identity_to_bundle.get(identity.file_index),
             "file_index": identity.file_index,
@@ -671,92 +770,23 @@ def _attach_skins(
         mappings.append(mapping)
         if not weights.weights_available:
             continue
-        missing = [
-            joint for joint in skeleton.joints if _NodeRef(*joint.identity) not in node_index
-        ]
-        if missing:
+        checked_rows = _check_skin_rows(
+            identity, weights, skeleton, node_index, source_vertex_indices, source_vertex_count
+        )
+        if isinstance(checked_rows, str):
             diagnostics.append(
                 {
                     "code": DIAG_MISSING_TARGET,
-                    "message": (
-                        f"renderer {identity}: {len(missing)} joints outside the"
-                        " exported subtree; no skin attached"
-                    ),
-                    "severity": "error",
-                    "source": _diagnostic_source(identity, identity_to_bundle),
-                }
-            )
-            continue
-        if (
-            weights.vertex_joints is None
-            or weights.vertex_weights is None
-            or len(weights.vertex_joints) != source_vertex_count
-            or len(weights.vertex_joints) != len(weights.vertex_weights)
-        ):
-            diagnostics.append(
-                {
-                    "code": DIAG_MISSING_TARGET,
-                    "message": (
-                        f"renderer {identity}: weight count does not match the native"
-                        f" mesh's {source_vertex_count} vertices; no skin attached"
-                    ),
-                    "severity": "error",
-                    "source": _diagnostic_source(identity, identity_to_bundle),
-                }
-            )
-            continue
-        if not skeleton.joints:
-            diagnostics.append(
-                {
-                    "code": DIAG_MISSING_TARGET,
-                    "message": f"renderer {identity}: skeleton has no joints; no skin attached",
-                    "severity": "error",
-                    "source": _diagnostic_source(identity, identity_to_bundle),
-                }
-            )
-            continue
-        if any(
-            source_index < 0 or source_index >= source_vertex_count
-            for source_index in source_vertex_indices
-        ):
-            diagnostics.append(
-                {
-                    "code": DIAG_MISSING_TARGET,
-                    "message": f"renderer {identity}: mesh vertex remap is out of range; no skin attached",
+                    "message": checked_rows,
                     "severity": "error",
                     "source": _diagnostic_source(identity, identity_to_bundle),
                 }
             )
             continue
 
-        remapped_joints: list[tuple[int, int, int, int]] = []
-        remapped_weights: list[tuple[float, float, float, float]] = []
-        invalid_skin_data = False
-        for source_index in source_vertex_indices:
-            joints_row = weights.vertex_joints[source_index]
-            weights_row = weights.vertex_weights[source_index]
-            try:
-                converted_weights = tuple(float(weight) for weight in weights_row)
-            except (TypeError, ValueError, OverflowError):
-                invalid_skin_data = True
-                break
-            if (
-                len(joints_row) != 4
-                or any(
-                    not isinstance(joint, int)
-                    or joint < 0
-                    or joint >= len(skeleton.joints)
-                    or joint > 65535
-                    for joint in joints_row
-                )
-                or len(converted_weights) != 4
-                or any(not math.isfinite(weight) or weight < 0 for weight in converted_weights)
-            ):
-                invalid_skin_data = True
-                break
-            remapped_joints.append(tuple(joints_row))
-            remapped_weights.append(converted_weights)
-        if invalid_skin_data:
+        vertex_joints, vertex_weights = checked_rows
+        remapped = _remap_skin_rows(vertex_joints, vertex_weights, skeleton, source_vertex_indices)
+        if remapped is None:
             diagnostics.append(
                 {
                     "code": DIAG_MISSING_TARGET,
@@ -766,6 +796,7 @@ def _attach_skins(
                 }
             )
             continue
+        remapped_joints, remapped_weights = remapped
 
         inverse_binds = scene.add_inverse_bind_matrices(list(skeleton.inverse_bind_matrices))
         skin_index = scene.add_skin(

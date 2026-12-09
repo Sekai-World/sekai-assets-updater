@@ -419,6 +419,80 @@ def test_add_mesh_writes_each_primitive_with_shared_attributes() -> None:
     ]
 
 
+def _native_triangle_mesh(*sub_meshes) -> SimpleNamespace:
+    return SimpleNamespace(
+        vertex_count=3,
+        positions=SimpleNamespace(
+            dimension=3, data=struct.pack("<9f", *(v for row in _TRI_POSITIONS for v in row))
+        ),
+        normals=None,
+        uvs=[],
+        sub_meshes=list(sub_meshes),
+    )
+
+
+@pytest.mark.parametrize(
+    ("sub_meshes", "message"),
+    [
+        ((), "native mesh has no submeshes"),
+        (
+            (SimpleNamespace(index_count=4, indices=b"\x00" * 16),),
+            "native mesh submesh 0 index_count must be a non-negative triangle-list length",
+        ),
+        (
+            (SimpleNamespace(index_count=-3, indices=b""),),
+            "native mesh submesh 0 index_count must be a non-negative triangle-list length",
+        ),
+        (
+            (SimpleNamespace(index_count=3.0, indices=b"\x00" * 12),),
+            "native mesh submesh 0 index_count must be a non-negative triangle-list length",
+        ),
+        (
+            (
+                SimpleNamespace(index_count=3, indices=struct.pack("<3I", 0, 1, 2)),
+                SimpleNamespace(index_count=3, indices=[0, 1, 2]),
+            ),
+            "native mesh submesh 1 indices must be bytes",
+        ),
+        (
+            (SimpleNamespace(index_count=3, indices=b"\x00" * 8),),
+            "native mesh submesh 0 index byte length 8 does not match index_count 3",
+        ),
+        (
+            (SimpleNamespace(index_count=3, indices=struct.pack("<3I", 0, 1, 3)),),
+            "native mesh submesh 0 index exceeds vertex_count",
+        ),
+    ],
+)
+def test_parse_native_mesh_rejects_invalid_submeshes(sub_meshes, message) -> None:
+    from updater.extract.glb.export import _parse_native_mesh
+
+    with pytest.raises(ValueError) as excinfo:
+        _parse_native_mesh(_native_triangle_mesh(*sub_meshes))
+
+    assert str(excinfo.value) == message
+
+
+def test_parse_native_mesh_reverses_winding_per_submesh() -> None:
+    from updater.extract.glb.export import _parse_native_mesh
+
+    geometry = _parse_native_mesh(
+        _native_triangle_mesh(
+            SimpleNamespace(index_count=0, indices=b""),
+            SimpleNamespace(index_count=6, indices=bytearray(struct.pack("<6I", 0, 1, 2, 2, 1, 0))),
+            SimpleNamespace(index_count=3, indices=memoryview(struct.pack("<3I", 1, 2, 0))),
+        )
+    )
+
+    assert geometry["primitives"] == [
+        {"indices": []},
+        {"indices": [0, 2, 1, 2, 0, 1]},
+        {"indices": [1, 0, 2]},
+    ]
+    assert geometry["source_vertex_indices"] == [0, 1, 2]
+    assert geometry["source_vertex_count"] == 3
+
+
 def test_parse_obj_mesh_mirrors_dedups_and_reverses_winding() -> None:
     geometry = parse_obj_mesh(TRIANGLE_OBJ)
 
