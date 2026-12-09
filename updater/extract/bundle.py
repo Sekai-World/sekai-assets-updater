@@ -2,13 +2,14 @@
 
 import asyncio
 import logging
+from dataclasses import replace
 from functools import partial
 from pathlib import Path as StdPath
 from typing import Dict, List
 
 from anyio import Path
 
-from updater.extract.sync_worker import _extract_bundle_files_sync
+from updater.extract.sync_worker import Model3DExtractionFacts, _extract_bundle_files_sync
 from updater.media.audio import process_extracted_audio_file
 from updater.media.images import (
     get_texture_output_formats,
@@ -43,6 +44,52 @@ def _discard_exported_file(exported_files: list[Path], file_path: Path) -> None:
         exported_files.remove(file_path_lower)
     except ValueError:
         logger.debug("%s not tracked in exported_files, skip removal", file_path)
+
+
+def _filter_model3d_facts_to_final_files(
+    facts: Model3DExtractionFacts,
+    exported_files: List[Path],
+    extracted_root: StdPath,
+) -> Model3DExtractionFacts:
+    """Keep only facts backed by files that survived cleanup and remain contained."""
+
+    extracted_root = extracted_root.absolute()
+    final_paths: set[str] = set()
+    for file_path in exported_files:
+        standard_path = StdPath(file_path.as_posix()).absolute()
+        relative_path = standard_path.relative_to(extracted_root).as_posix()
+        if not standard_path.exists():
+            continue
+        contained_path = validate_contained_file(extracted_root, relative_path)
+        final_paths.add(contained_path.relative_to(extracted_root).as_posix())
+
+    object_records = []
+    for fact in facts.object_records:
+        if fact.path not in final_paths:
+            continue
+        validate_contained_file(extracted_root, fact.path)
+        object_records.append(fact)
+    fbx_exports = []
+    for export in facts.fbx_exports:
+        if export.status != "written":
+            fbx_exports.append(export)
+            continue
+
+        model_path = export.model_path if export.model_path in final_paths else None
+        texture_paths = tuple(path for path in export.texture_paths if path in final_paths)
+        if model_path is None and not texture_paths:
+            continue
+        if model_path is not None:
+            validate_contained_file(extracted_root, model_path)
+        for texture_path in texture_paths:
+            validate_contained_file(extracted_root, texture_path)
+        fbx_exports.append(replace(export, model_path=model_path, texture_paths=texture_paths))
+
+    return replace(
+        facts,
+        object_records=tuple(object_records),
+        fbx_exports=tuple(fbx_exports),
+    )
 
 
 async def _append_audio_outputs(
@@ -120,16 +167,23 @@ async def extract_asset_bundle(
     bundle_save_path: Path,
     bundle: Dict[str, str],
     extracted_save_path: Path,
-    unity_version: str = None,
+    unity_version: str | None = None,
     config=None,
     bundle_cache_root: Path | None = None,
     cost_class: str | None = None,
-) -> List[Path]:
+    *,
+    collect_model3d_facts: bool = False,
+) -> List[Path] | tuple[List[Path], Model3DExtractionFacts]:
     """Extract the asset bundle to the specified directory.
 
     ``cost_class`` is the adaptive scheduler's advisory tag: media-classified
     bundles run on the media extract pool, all other values (including None)
     keep the legacy shared pool.
+
+    By default this returns the legacy file list. With ``collect_model3d_facts``
+    enabled it returns ``(file_list, facts)``; fact paths are validated relative
+    to ``extracted_save_path`` at the worker boundary and filtered against files
+    that survive post-processing cleanup.
     """
     live2d_bundle = is_live2d_bundle(bundle)
     if getattr(config, "UPDATER_MODE", "assets") in {"live2d", "live2d-associated"} and bundle.get(
@@ -141,22 +195,58 @@ async def extract_asset_bundle(
     worker_bundle["_enable_model3d_fbx_export"] = bool(  # type: ignore[index]
         getattr(config, "ENABLE_MODEL3D_FBX_EXPORT", False)
     )
-    exported_paths, audio_jobs, video_jobs = await loop.run_in_executor(
-        _resolve_extract_pool(config, cost_class),
-        partial(
-            _extract_bundle_files_sync,
-            bundle_save_path.as_posix(),
-            worker_bundle,
-            extracted_save_path.as_posix(),
-            unity_version,
-            get_texture_output_formats(config),
-            bundle_cache_root.as_posix() if bundle_cache_root is not None else None,
-            live2d_bundle=live2d_bundle,
-            webp_method=get_texture_webp_method(config),
-            png_compression=get_texture_png_compression(config),
-            usm_in_memory_limit=get_usm_in_memory_limit(config),
-        ),
-    )
+    worker_pool = _resolve_extract_pool(config, cost_class)
+    texture_formats = get_texture_output_formats(config)
+    webp_method = get_texture_webp_method(config)
+    png_compression = get_texture_png_compression(config)
+    usm_in_memory_limit = get_usm_in_memory_limit(config)
+    bundle_cache_path = bundle_cache_root.as_posix() if bundle_cache_root is not None else None
+    if collect_model3d_facts:
+        worker_result = await loop.run_in_executor(
+            worker_pool,
+            partial(
+                _extract_bundle_files_sync,
+                bundle_save_path.as_posix(),
+                worker_bundle,
+                extracted_save_path.as_posix(),
+                unity_version,
+                texture_formats,
+                bundle_cache_path,
+                live2d_bundle=live2d_bundle,
+                webp_method=webp_method,
+                png_compression=png_compression,
+                usm_in_memory_limit=usm_in_memory_limit,
+                collect_model3d_facts=True,
+            ),
+        )
+        exported_paths, audio_jobs, video_jobs, extraction_facts = worker_result
+        extracted_root = StdPath(extracted_save_path.as_posix())
+        for fact in extraction_facts.object_records:
+            validate_contained_file(extracted_root, fact.path)
+        for fbx_fact in extraction_facts.fbx_exports:
+            if fbx_fact.model_path is not None:
+                validate_contained_file(extracted_root, fbx_fact.model_path)
+            for texture_path in fbx_fact.texture_paths:
+                validate_contained_file(extracted_root, texture_path)
+    else:
+        worker_result = await loop.run_in_executor(
+            worker_pool,
+            partial(
+                _extract_bundle_files_sync,
+                bundle_save_path.as_posix(),
+                worker_bundle,
+                extracted_save_path.as_posix(),
+                unity_version,
+                texture_formats,
+                bundle_cache_path,
+                live2d_bundle=live2d_bundle,
+                webp_method=webp_method,
+                png_compression=png_compression,
+                usm_in_memory_limit=usm_in_memory_limit,
+            ),
+        )
+        exported_paths, audio_jobs, video_jobs = worker_result
+        extraction_facts = None
 
     exported_files: List[Path] = [Path(path) for path in exported_paths]
 
@@ -164,4 +254,11 @@ async def extract_asset_bundle(
     await _append_video_outputs(exported_files, video_jobs, extracted_save_path, config)
     await _cleanup_extracted_files(exported_files, extracted_save_path)
 
+    if extraction_facts is not None:
+        extraction_facts = _filter_model3d_facts_to_final_files(
+            extraction_facts,
+            exported_files,
+            StdPath(extracted_save_path.as_posix()),
+        )
+        return exported_files, extraction_facts
     return exported_files
