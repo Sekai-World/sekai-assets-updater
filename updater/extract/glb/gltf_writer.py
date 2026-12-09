@@ -264,6 +264,24 @@ class GlbScene:
 
     # -- scene assembly ----------------------------------------------------
 
+    @staticmethod
+    def _validate_primitive_specs(
+        primitive_specs: list[dict[str, Any]],
+        positions: list[tuple[float, float, float]],
+    ) -> None:
+        for primitive_spec in primitive_specs:
+            primitive_indices = primitive_spec.get("indices")
+            primitive_material = primitive_spec.get("material_index")
+            if not isinstance(primitive_indices, list):
+                raise ValueError("primitive indices must be a list")
+            if not isinstance(primitive_material, int) or primitive_material < 0:
+                raise ValueError("primitive material_index must be a non-negative integer")
+            if any(
+                not isinstance(index, int) or index < 0 or index >= len(positions)
+                for index in primitive_indices
+            ):
+                raise ValueError("primitive index is outside the mesh vertex range")
+
     def add_mesh(
         self,
         *,
@@ -287,18 +305,7 @@ class GlbScene:
             primitive_specs = primitives
         if not primitive_specs:
             raise ValueError("mesh must contain at least one primitive")
-        for primitive_spec in primitive_specs:
-            primitive_indices = primitive_spec.get("indices")
-            primitive_material = primitive_spec.get("material_index")
-            if not isinstance(primitive_indices, list):
-                raise ValueError("primitive indices must be a list")
-            if not isinstance(primitive_material, int) or primitive_material < 0:
-                raise ValueError("primitive material_index must be a non-negative integer")
-            if any(
-                not isinstance(index, int) or index < 0 or index >= len(positions)
-                for index in primitive_indices
-            ):
-                raise ValueError("primitive index is outside the mesh vertex range")
+        self._validate_primitive_specs(primitive_specs, positions)
 
         attributes = {
             "POSITION": self.add_positions(positions),

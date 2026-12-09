@@ -318,6 +318,107 @@ def test_json_and_bin_chunk_magicians_are_declared() -> None:
     assert BIN_CHUNK_MAGIC == 0x004E4942
 
 
+_TRI_POSITIONS = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        (
+            {"normals": [(0.0, 0.0, 1.0)] * 2},
+            "mesh POSITION, NORMAL, and TEXCOORD_0 counts must match",
+        ),
+        ({"indices": None}, "add_mesh requires indices/material_index or primitives"),
+        ({"material_index": None}, "add_mesh requires indices/material_index or primitives"),
+        (
+            {"primitives": [{"indices": [0, 1, 2], "material_index": 0}]},
+            "add_mesh cannot combine primitives with indices/material_index",
+        ),
+        (
+            {"indices": None, "material_index": None, "primitives": []},
+            "mesh must contain at least one primitive",
+        ),
+        (
+            {"indices": None, "material_index": None, "primitives": [{"material_index": 0}]},
+            "primitive indices must be a list",
+        ),
+        (
+            {"indices": (0, 1, 2), "material_index": 0},
+            "primitive indices must be a list",
+        ),
+        ({"material_index": -1}, "primitive material_index must be a non-negative integer"),
+        ({"material_index": 0.0}, "primitive material_index must be a non-negative integer"),
+        ({"indices": [0, 1, 3]}, "primitive index is outside the mesh vertex range"),
+        ({"indices": [0, 1, -1]}, "primitive index is outside the mesh vertex range"),
+        ({"indices": [0, 1, 2.0]}, "primitive index is outside the mesh vertex range"),
+        (
+            {
+                "indices": None,
+                "material_index": None,
+                "primitives": [
+                    {"indices": [0, 1, 2], "material_index": 0},
+                    {"indices": [0, 1, 9], "material_index": -1},
+                ],
+            },
+            "primitive material_index must be a non-negative integer",
+        ),
+    ],
+)
+def test_add_mesh_rejects_invalid_inputs_before_writing(kwargs, message) -> None:
+    scene = GlbScene()
+    arguments = {
+        "name": "tri",
+        "positions": _TRI_POSITIONS,
+        "normals": [(0.0, 0.0, 1.0)] * 3,
+        "texcoords": [(0.0, 0.0)] * 3,
+        "indices": [0, 1, 2],
+        "material_index": 0,
+    }
+    arguments.update(kwargs)
+
+    with pytest.raises(ValueError) as excinfo:
+        scene.add_mesh(**arguments)
+
+    assert str(excinfo.value) == message
+    assert scene._meshes == [] and scene._accessors == [] and scene._bin == bytearray()
+
+
+def test_add_mesh_writes_each_primitive_with_shared_attributes() -> None:
+    scene = GlbScene()
+
+    mesh_index = scene.add_mesh(
+        name="two",
+        positions=_TRI_POSITIONS,
+        normals=[(0.0, 0.0, 1.0)] * 3,
+        texcoords=[(0.0, 0.0)] * 3,
+        primitives=[
+            {"indices": [0, 1, 2], "material_index": 1},
+            {"indices": [2, 1, 0], "material_index": 0},
+        ],
+    )
+
+    assert mesh_index == 0
+    assert scene._meshes == [
+        {
+            "name": "two",
+            "primitives": [
+                {
+                    "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
+                    "indices": 3,
+                    "material": 1,
+                    "mode": 4,
+                },
+                {
+                    "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
+                    "indices": 4,
+                    "material": 0,
+                    "mode": 4,
+                },
+            ],
+        }
+    ]
+
+
 def test_parse_obj_mesh_mirrors_dedups_and_reverses_winding() -> None:
     geometry = parse_obj_mesh(TRIANGLE_OBJ)
 
