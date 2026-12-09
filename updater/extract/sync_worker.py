@@ -5,8 +5,10 @@ import os
 import re
 import shutil
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path as StdPath
-from typing import TYPE_CHECKING, Any, Dict
+from pathlib import PurePosixPath
+from typing import TYPE_CHECKING, Any, Dict, Literal, overload
 
 if TYPE_CHECKING:
     from updater.extract.glb.collection import GlbCollectionExtraction
@@ -39,7 +41,12 @@ from updater.extract.paths import (
 from updater.extract.paths import (
     stream_files as _stream_files,
 )
-from updater.extract.unity_objects import extract_unity_objects
+from updater.extract.unity_objects import (
+    AnimationClipCoverage,
+    UnityObjectExtractionFacts,
+    UnityObjectFact,
+    extract_unity_objects,
+)
 from updater.media.acb import decode_acb_bytes, extract_acb
 from updater.media.video import (
     DEFAULT_USM_IN_MEMORY_MAX_BYTES,
@@ -61,6 +68,75 @@ from updater.unity_rs_adapter import read_fbx_with_textures as _read_fbx_with_te
 
 logger = logging.getLogger("live2d")
 _BYTES_SUFFIX = ".bytes"
+
+
+@dataclass(frozen=True, slots=True)
+class FbxExportFact:
+    """Outcome and files written by one optional FBX export attempt."""
+
+    bundle_name: str
+    status: str
+    model_path: str | None = None
+    texture_paths: tuple[str, ...] = ()
+    skipped_texture_names: tuple[str, ...] = ()
+    diagnostic: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Model3DExtractionFacts:
+    """Pickle-safe extraction facts returned separately from legacy file jobs."""
+
+    object_records: tuple[UnityObjectFact, ...]
+    animation_clip_coverage: AnimationClipCoverage
+    fbx_exports: tuple[FbxExportFact, ...]
+
+    @property
+    def textures(self) -> tuple[str, ...]:
+        """Direct PNG textures from successful FBX exports only."""
+
+        paths = (
+            path
+            for export in self.fbx_exports
+            if export.status == "written"
+            for path in export.texture_paths
+            if PurePosixPath(path).parent.name == "fbx"
+            and PurePosixPath(path).suffix.lower() == ".png"
+        )
+        return tuple(dict.fromkeys(paths))
+
+    @property
+    def unity_texture_records(self) -> tuple[UnityObjectFact, ...]:
+        """Ordinary Unity texture outputs, separate from the #100 FBX textures."""
+
+        return tuple(
+            record
+            for record in self.object_records
+            if record.unity_type in {"Texture2D", "Texture2DArray", "Sprite"}
+        )
+
+    @property
+    def avatars(self) -> tuple[UnityObjectFact, ...]:
+        return tuple(record for record in self.object_records if record.unity_type == "Avatar")
+
+    @property
+    def materials(self) -> tuple[UnityObjectFact, ...]:
+        return tuple(record for record in self.object_records if record.unity_type == "Material")
+
+    @property
+    def prefabs(self) -> tuple[UnityObjectFact, ...]:
+        return tuple(record for record in self.object_records if record.unity_type == "GameObject")
+
+    @property
+    def animation_clips(self) -> tuple[UnityObjectFact, ...]:
+        return tuple(
+            record for record in self.object_records if record.unity_type == "AnimationClip"
+        )
+
+
+_LegacyBundleWorkerResult = tuple[list[str], list[tuple[str, list[str]]], list[str]]
+_Model3DBundleWorkerResult = tuple[
+    list[str], list[tuple[str, list[str]]], list[str], Model3DExtractionFacts
+]
 
 
 def _is_known_fbx_read_error(exc: Exception) -> bool:
@@ -110,7 +186,11 @@ def _rollback_fbx_outputs(fbx_written: list[tuple[StdPath, bytes | None]]) -> No
 
 
 def _export_model_fbx(
-    unity_file, output_root: StdPath, bundle_name: str, exported_files: list[StdPath]
+    unity_file,
+    output_root: StdPath,
+    bundle_name: str,
+    exported_files: list[StdPath],
+    fbx_facts: list[FbxExportFact] | None = None,
 ) -> None:
     _validate_fbx_bundle_name(bundle_name)
     # resolve_secure_path permits legitimate nested POSIX paths while
@@ -125,6 +205,14 @@ def _export_model_fbx(
         if not _is_known_fbx_read_error(exc):
             raise
         logger.warning("FBX export unsupported for %s, skipping FBX: %s", bundle_name, exc)
+        if fbx_facts is not None:
+            fbx_facts.append(
+                FbxExportFact(
+                    bundle_name=bundle_name,
+                    status="skipped",
+                    diagnostic=str(exc),
+                )
+            )
         return
     fbx_dir = bundle_dir / "fbx"
     fbx_dir.mkdir(parents=True, exist_ok=True)
@@ -142,6 +230,17 @@ def _export_model_fbx(
     exported_files.extend([path for path, _previous_data in fbx_written])
     for skipped in payload.skipped:
         logger.warning("Skipped FBX texture %s in %s", skipped, bundle_name)
+    if fbx_facts is not None:
+        written_paths = [path.relative_to(output_root).as_posix() for path, _ in fbx_written]
+        fbx_facts.append(
+            FbxExportFact(
+                bundle_name=bundle_name,
+                status="written",
+                model_path=written_paths[0],
+                texture_paths=tuple(written_paths[1:]),
+                skipped_texture_names=tuple(payload.skipped),
+            )
+        )
 
 
 def _copy_shared_audio_outputs(
@@ -491,6 +590,7 @@ def _process_movie_groups(
         )
 
 
+@overload
 def _extract_bundle_files_sync(
     bundle_save_path: str,
     bundle: Dict[str, Any],
@@ -503,7 +603,58 @@ def _extract_bundle_files_sync(
     webp_method: int | None = None,
     png_compression: str | int | None = None,
     usm_in_memory_limit: int | None = None,
-) -> tuple[list[str], list[tuple[str, list[str]]], list[str]]:
+    collect_model3d_facts: Literal[True],
+) -> _Model3DBundleWorkerResult: ...
+
+
+@overload
+def _extract_bundle_files_sync(
+    bundle_save_path: str,
+    bundle: Dict[str, Any],
+    extracted_save_path: str,
+    unity_version: str | None,
+    texture_output_formats: tuple[str, ...],
+    bundle_cache_root: str | None = None,
+    *,
+    live2d_bundle: bool = False,
+    webp_method: int | None = None,
+    png_compression: str | int | None = None,
+    usm_in_memory_limit: int | None = None,
+    collect_model3d_facts: Literal[False] = False,
+) -> _LegacyBundleWorkerResult: ...
+
+
+@overload
+def _extract_bundle_files_sync(
+    bundle_save_path: str,
+    bundle: Dict[str, Any],
+    extracted_save_path: str,
+    unity_version: str | None,
+    texture_output_formats: tuple[str, ...],
+    bundle_cache_root: str | None = None,
+    *,
+    live2d_bundle: bool = False,
+    webp_method: int | None = None,
+    png_compression: str | int | None = None,
+    usm_in_memory_limit: int | None = None,
+    collect_model3d_facts: bool,
+) -> _LegacyBundleWorkerResult | _Model3DBundleWorkerResult: ...
+
+
+def _extract_bundle_files_sync(
+    bundle_save_path: str,
+    bundle: Dict[str, Any],
+    extracted_save_path: str,
+    unity_version: str | None,
+    texture_output_formats: tuple[str, ...],
+    bundle_cache_root: str | None = None,
+    *,
+    live2d_bundle: bool = False,
+    webp_method: int | None = None,
+    png_compression: str | int | None = None,
+    usm_in_memory_limit: int | None = None,
+    collect_model3d_facts: bool = False,
+) -> _LegacyBundleWorkerResult | _Model3DBundleWorkerResult:
     from updater.media.images import DEFAULT_PNG_COMPRESSION, DEFAULT_WEBP_METHOD
 
     in_memory_limit: int = (
@@ -515,16 +666,77 @@ def _extract_bundle_files_sync(
 
     logger.debug("Loaded bundle %s from %s", bundle.get("bundleName"), bundle_save_path)
 
-    exported_files, post_process_acb_files, post_process_movie_bundles = extract_unity_objects(
-        unity_file,
-        output_root,
-        texture_output_formats,
-        live2d_bundle=live2d_bundle,
-        webp_method=DEFAULT_WEBP_METHOD if webp_method is None else webp_method,
-        png_compression=DEFAULT_PNG_COMPRESSION if png_compression is None else png_compression,
-    )
-    if bundle.get("_enable_model3d_fbx_export", False) and _has_mesh_scene(unity_file):
-        _export_model_fbx(unity_file, output_root, bundle["bundleName"], exported_files)
+    raw_bundle_name = bundle.get("bundleName", "")
+    bundle_name = raw_bundle_name if isinstance(raw_bundle_name, str) else ""
+    object_facts = UnityObjectExtractionFacts() if collect_model3d_facts else None
+    extract_kwargs = {
+        "live2d_bundle": live2d_bundle,
+        "webp_method": DEFAULT_WEBP_METHOD if webp_method is None else webp_method,
+        "png_compression": DEFAULT_PNG_COMPRESSION if png_compression is None else png_compression,
+    }
+    if object_facts is None:
+        exported_files, post_process_acb_files, post_process_movie_bundles = extract_unity_objects(
+            unity_file,
+            output_root,
+            texture_output_formats,
+            **extract_kwargs,
+        )
+    else:
+        exported_files, post_process_acb_files, post_process_movie_bundles = extract_unity_objects(
+            unity_file,
+            output_root,
+            texture_output_formats,
+            **extract_kwargs,
+            extraction_facts=object_facts,
+            bundle_name=bundle_name,
+        )
+
+    fbx_facts: list[FbxExportFact] = []
+    if bundle.get("_enable_model3d_fbx_export", False):
+        if _has_mesh_scene(unity_file):
+            if collect_model3d_facts:
+                fact_count_before = len(fbx_facts)
+                _export_model_fbx(
+                    unity_file,
+                    output_root,
+                    bundle["bundleName"],
+                    exported_files,
+                    fbx_facts=fbx_facts,
+                )
+                if (
+                    object_facts is not None
+                    and len(fbx_facts) > fact_count_before
+                    and fbx_facts[-1].status == "written"
+                ):
+                    overwritten_paths = {
+                        path
+                        for path in (
+                            fbx_facts[-1].model_path,
+                            *fbx_facts[-1].texture_paths,
+                        )
+                        if path is not None
+                    }
+                    object_facts.records[:] = [
+                        fact for fact in object_facts.records if fact.path not in overwritten_paths
+                    ]
+            else:
+                _export_model_fbx(unity_file, output_root, bundle["bundleName"], exported_files)
+        elif collect_model3d_facts:
+            fbx_facts.append(
+                FbxExportFact(
+                    bundle_name=bundle_name,
+                    status="not_attempted",
+                    diagnostic="no mesh scene; existing FBX content gate",
+                )
+            )
+    elif collect_model3d_facts:
+        fbx_facts.append(
+            FbxExportFact(
+                bundle_name=bundle_name,
+                status="disabled",
+                diagnostic="FBX export feature flag is disabled",
+            )
+        )
     audio_jobs: list[tuple[str, list[str]]] = []
     video_jobs: list[str] = []
 
@@ -558,11 +770,30 @@ def _extract_bundle_files_sync(
         if validated not in seen_paths:
             seen_paths.add(validated)
             validated_exported_files.append(validated)
-    return (
+    result = (
         [path.as_posix() for path in validated_exported_files],
         audio_jobs,
         video_jobs,
     )
+    if not collect_model3d_facts:
+        return result
+
+    assert object_facts is not None
+    for fact in object_facts.records:
+        validate_contained_file(output_root, fact.path)
+    for fbx_fact in fbx_facts:
+        if fbx_fact.model_path is not None:
+            validate_contained_file(output_root, fbx_fact.model_path)
+        for texture_path in fbx_fact.texture_paths:
+            validate_contained_file(output_root, texture_path)
+    coverage = object_facts.animation_clip_coverage
+    assert coverage is not None
+    facts = Model3DExtractionFacts(
+        object_records=tuple(object_facts.records),
+        animation_clip_coverage=coverage,
+        fbx_exports=tuple(fbx_facts),
+    )
+    return (*result, facts)
 
 
 def extract_collection_sync(
