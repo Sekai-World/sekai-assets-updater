@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 import os
 import shlex
 import shutil
 import subprocess
+import tempfile
 import traceback
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,6 +28,33 @@ from updater.model3d_rclone import (
 
 _REMOTE = "target"
 _SECRET = "test-only-secret-must-not-be-logged"
+
+
+_TEST_TEMP_BASE = Path(__file__).resolve().parents[1] / ".pytest-model3d-tmp"
+
+
+@pytest.fixture(scope="module")
+def _private_temp_base() -> Iterator[Path]:
+    """One private base directory below the checkout, removed after the module.
+
+    The writer rejects any temp root that has a group- or world-writable ancestor.
+    pytest's default base lives under ``/tmp``, which is mode 1777 on Linux (and so
+    on CI runners), so every test would be refused there. Removal is deferred to
+    module teardown because some tests fake ``os.lstat``, which would break
+    ``shutil.rmtree`` if it ran while their monkeypatch was still active.
+    """
+    _TEST_TEMP_BASE.mkdir(mode=0o700, exist_ok=True)
+    base = Path(tempfile.mkdtemp(prefix="run-", dir=_TEST_TEMP_BASE))
+    yield base
+    shutil.rmtree(base, ignore_errors=True)
+    with contextlib.suppress(OSError):
+        _TEST_TEMP_BASE.rmdir()
+
+
+@pytest.fixture
+def tmp_path(_private_temp_base: Path) -> Path:
+    """A private per-test directory that replaces pytest's default ``tmp_path``."""
+    return Path(tempfile.mkdtemp(prefix="t-", dir=_private_temp_base))
 
 
 @pytest.fixture(autouse=True)
