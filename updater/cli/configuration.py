@@ -130,9 +130,30 @@ def _validate_program_settings(cfg: ConfigLike, mode: str, errors: list[str]) ->
         _require_program(os.environ.get("VGMSTREAM_CLI", "vgmstream-cli"), "vgmstream-cli", errors)
 
     storage_targets = getattr(cfg, "ASSET_REMOTE_STORAGE", None) or []
+    model3d_rclone_targets = [
+        storage
+        for storage in storage_targets
+        if storage.get("type") == "normal" and storage.get("backend") == "model3d-rclone"
+    ]
+    model3d_publication_opted_in = getattr(cfg, "ENABLE_MODEL3D_PUBLICATION", False) is True
+    if model3d_rclone_targets and not model3d_publication_opted_in:
+        errors.append("normal backend 'model3d-rclone' requires ENABLE_MODEL3D_PUBLICATION=True")
+
     for index, storage in enumerate(storage_targets):
         if storage.get("type") == "normal":
+            if storage.get("backend") == "model3d-rclone":
+                # Its executable is in the immutable, digest-pinned binding;
+                # never route this target through the generic mutable uploader.
+                continue
             _require_program(storage.get("program"), f"upload storage {index}", errors)
+
+    if model3d_publication_opted_in:
+        try:
+            from updater.model3d_pipeline import validate_model3d_publication_targets
+
+            validate_model3d_publication_targets(cfg)
+        except (OSError, TypeError, ValueError) as exc:
+            errors.append(f"invalid model3d publication targets: {exc}")
 
     enabled_specialized_modes = get_enabled_specialized_modes(mode, cfg)
     for specialized_mode in enabled_specialized_modes:

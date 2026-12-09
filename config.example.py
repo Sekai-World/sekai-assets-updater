@@ -14,6 +14,33 @@ REGION = SekaiServerRegion.JP
 UPDATER_MODE = "assets"
 # Optional additional export for bundles containing 3D scene meshes.
 ENABLE_MODEL3D_FBX_EXPORT = False
+# Durable model3d manifest/index publication is separately opt-in. Targets may
+# be fixed OpenDAL "fs" roots or explicit `model3d-rclone` targets with a human
+# S3 physical-namespace attestation and a pinned binary/config digest binding.
+# An rclone alias is never treated as physical identity. In this mode every
+# normal legacy output, manifest and index uses the same pinned target binding;
+# generic `base`/`program`/`args` rclone targets fail closed.
+ENABLE_MODEL3D_PUBLICATION = False
+# Operator attestations required before any model3d publication or recovery.
+MODEL3D_PUBLICATION_AUTHORIZED = False
+MODEL3D_SINGLE_WRITER_CONFIRMED = False
+# These directories are never created by the updater. The state file's parent
+# must already exist; MODEL3D_STAGING_ROOT must already exist with mode 0700,
+# be owned by this user, and have its parent entry durably synced by its owner.
+MODEL3D_STATE_PATH = None  # Example: Path("/absolute/private/state/model3d.json")
+MODEL3D_STAGING_ROOT = None  # Example: Path("/absolute/private/staging")
+# Required only when MODEL3D_STATE_PATH does not exist. Supply the complete
+# operator-verified historical inventory and provenance; no empty baseline is
+# inferred. Shape: {"trusted": True, "source": {...}, "inventory": {...}}.
+MODEL3D_BOOTSTRAP = None
+# Normally None. If the durable `.<MODEL3D_STATE_PATH.name>.rclone-dirty.json`
+# sidecar exists after an interrupted rclone write, automatic recovery is
+# disabled. An operator must inspect that private marker, verify every listed
+# orphan rclone process has stopped and reconcile the remote state, then provide this exact
+# one-run confirmation. The updater consumes it before any retry and retains an
+# append-only private acknowledgement record; do not set either boolean by
+# default.
+MODEL3D_RCLONE_RECOVERY_CONFIRMATION = None
 
 # Game Unity version (a released version such as 2022.3.21f1). Bundles strip their
 # engine version, so extraction reads object layouts from this value.
@@ -261,6 +288,39 @@ ASSET_REMOTE_STORAGE = [
         "args": ["copy", "src", "dst"],
     },
 ]
+
+# For ENABLE_MODEL3D_PUBLICATION=True with rclone, replace the generic entry
+# above with this reviewed shape (use the actual owner-verified endpoint/bucket
+# and local hashes; credentials stay only in the owner-only config file):
+# ASSET_REMOTE_STORAGE = [
+#     {
+#         "type": "normal",
+#         "backend": "model3d-rclone",
+#         "attestation": {
+#             "authority": "s3.example.invalid",
+#             "container": "example-assets",
+#             "prefix": "sekai-assets",
+#             "backend": "s3",
+#             "attested_by": "operator-name",
+#             "owner_attested": True,
+#         },
+#         "binding": {
+#             "binary": "/absolute/trusted/bin/rclone",
+#             "binary_sha256": "<64 lowercase hex chars>",
+#             "config": "/absolute/private/rclone.conf",
+#             "config_sha256": "<64 lowercase hex chars>",
+#             "temp_root": "/absolute/private/rclone-temp",
+#             "remote_name": "sekai_assets",
+#             "remote_base": "sekai_assets:example-assets/sekai-assets",
+#             "timeout_seconds": 60,
+#         },
+#     },
+# ]
+# The config file must contain only the selected direct S3 remote and the
+# reviewed static-credential option allowlist. These local checks do not verify
+# provider semantics or online write permissions. Production use remains
+# blocked until complete trusted history/bootstrap and bundle completeness are
+# independently established.
 
 # Optional post-processing in the default assets mode. Explicit --mode
 # live2d/live2d-associated/charts always runs its corresponding post-processor.
