@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import importlib.util
 import json
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -16,6 +21,7 @@ from anyio import Path as AnyPath
 
 from updater import model3d_pipeline as model3d_pipeline_module
 from updater import model3d_publication, pipeline
+from updater import model3d_rclone as model3d_rclone_module
 from updater.cli import configuration, entry, runner
 from updater.extract.sync_worker import FbxExportFact, Model3DExtractionFacts
 from updater.extract.unity_objects import AnimationClipCoverage, UnityObjectFact
@@ -43,6 +49,46 @@ from updater.model3d_rclone import (
 )
 from updater.model3d_state import Model3DStateStore
 from updater.pipeline import PipelineArtifact
+
+_TEST_TEMP_BASE = Path(__file__).resolve().parents[1] / ".pytest-model3d-tmp"
+
+
+@pytest.fixture(scope="module")
+def _private_temp_base() -> Iterator[Path]:
+    """One private base directory below the checkout, removed after the module.
+
+    The rclone writer rejects any temp root, binary or config path that has a
+    group- or world-writable ancestor. pytest's default base lives under ``/tmp``,
+    which is mode 1777 on Linux (and so on CI runners), so tests that reach the
+    real writer must not use it.
+    """
+    _TEST_TEMP_BASE.mkdir(mode=0o700, exist_ok=True)
+    base = Path(tempfile.mkdtemp(prefix="run-", dir=_TEST_TEMP_BASE))
+    yield base
+    shutil.rmtree(base, ignore_errors=True)
+    with contextlib.suppress(OSError):
+        _TEST_TEMP_BASE.rmdir()
+
+
+@pytest.fixture
+def private_tmp_path(_private_temp_base: Path) -> Path:
+    """A per-test directory whose ancestors the rclone writer accepts."""
+    return Path(tempfile.mkdtemp(prefix="t-", dir=_private_temp_base))
+
+
+@pytest.fixture
+def hermetic_rclone_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drop the host's ``RCLONE_*`` and cloud variables, which the writer refuses.
+
+    Hosted CI runners export some (for example ``AZURE_EXTENSION_DIR``).
+    """
+    for name in list(os.environ):
+        upper = name.upper()
+        if upper.startswith("RCLONE_") or upper.startswith(
+            model3d_rclone_module._CLOUD_ENV_PREFIXES
+        ):
+            monkeypatch.delenv(name)
+
 
 _HISTORY = "archive/trusted"
 _MODEL = "models/character/hero"
@@ -949,9 +995,11 @@ def test_rclone_legacy_and_manifest_publication_share_one_exact_writer(
 
 
 @pytest.mark.parametrize("drift", ["binary", "config", "credential"])
+@pytest.mark.usefixtures("hermetic_rclone_environment")
 def test_rclone_binding_drift_is_rejected_before_process_start(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drift: str
+    private_tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drift: str
 ) -> None:
+    tmp_path = private_tmp_path
     config = _config(tmp_path, target_count=1)
     target = _rclone_storage(tmp_path / "target")
     _configure_rclone(config, [target])
