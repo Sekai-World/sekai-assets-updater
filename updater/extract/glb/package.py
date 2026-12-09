@@ -306,6 +306,37 @@ def _validate_animation_payloads(
     return animation_documents, problems
 
 
+def _bundle_absent_from_sources(entry: Mapping[str, Any], source_bundle_names: set[str]) -> bool:
+    return (
+        not isinstance(entry.get("bundle_name"), str)
+        or entry.get("bundle_name") not in source_bundle_names
+    )
+
+
+def _append_clip_source_bundle_problems(
+    clip: Mapping[str, Any], source_bundle_names: set[str], problems: list[str]
+) -> None:
+    asset = clip.get("asset")
+    if (
+        isinstance(asset, Mapping)
+        and asset.get("resolved") is True
+        and _bundle_absent_from_sources(asset, source_bundle_names)
+    ):
+        problems.append(
+            f"clip asset bundle {asset.get('bundle_name')!r} is absent from source_bundles"
+        )
+    for reference in clip.get("resolved_references", ()):
+        if (
+            isinstance(reference, Mapping)
+            and reference.get("resolved") is True
+            and _bundle_absent_from_sources(reference, source_bundle_names)
+        ):
+            problems.append(
+                f"resolved reference bundle {reference.get('bundle_name')!r} "
+                "is absent from source_bundles"
+            )
+
+
 def _append_timeline_source_bundle_problems(
     timeline_document: Mapping[str, Any], source_bundle_names: set[str], problems: list[str]
 ) -> None:
@@ -315,35 +346,10 @@ def _append_timeline_source_bundle_problems(
         for clip in track.get("clips", ()):
             if not isinstance(clip, Mapping):
                 continue
-            asset = clip.get("asset")
-            if (
-                isinstance(asset, Mapping)
-                and asset.get("resolved") is True
-                and (
-                    not isinstance(asset.get("bundle_name"), str)
-                    or asset.get("bundle_name") not in source_bundle_names
-                )
-            ):
-                problems.append(
-                    f"clip asset bundle {asset.get('bundle_name')!r} is absent from source_bundles"
-                )
-            for reference in clip.get("resolved_references", ()):
-                if (
-                    isinstance(reference, Mapping)
-                    and reference.get("resolved") is True
-                    and (
-                        not isinstance(reference.get("bundle_name"), str)
-                        or reference.get("bundle_name") not in source_bundle_names
-                    )
-                ):
-                    problems.append(
-                        f"resolved reference bundle {reference.get('bundle_name')!r} "
-                        "is absent from source_bundles"
-                    )
+            _append_clip_source_bundle_problems(clip, source_bundle_names, problems)
     for reference in timeline_document.get("animation_references", ()):
-        if isinstance(reference, Mapping) and (
-            not isinstance(reference.get("bundle_name"), str)
-            or reference.get("bundle_name") not in source_bundle_names
+        if isinstance(reference, Mapping) and _bundle_absent_from_sources(
+            reference, source_bundle_names
         ):
             problems.append(
                 f"animation reference bundle {reference.get('bundle_name')!r} "
@@ -381,6 +387,39 @@ def _append_animation_identity_problems(
             problems.append(f"animation reference {url}: artifact identity mismatch")
 
 
+def _append_timeline_document_problems(
+    manifest: Mapping[str, Any],
+    timeline_document: dict[str, Any],
+    artifact_by_url: Mapping[str, PackageArtifact],
+    animation_documents: Mapping[str, Mapping[str, Any]],
+    source_bundle_names: set[str],
+    expected_timeline_document: Mapping[str, Any] | None,
+    problems: list[str],
+) -> None:
+    if timeline_document["package_id"] != manifest["package_id"]:
+        problems.append(f"{TIMELINE_PLAYABLE_URL}: package_id does not match manifest")
+    timeline_bundle_name = timeline_document.get("bundle_name")
+    if not isinstance(timeline_bundle_name, str) or timeline_bundle_name not in source_bundle_names:
+        problems.append(f"{TIMELINE_PLAYABLE_URL}: timeline bundle is absent from source_bundles")
+    if expected_timeline_document is not None:
+        expected_json = json.dumps(
+            dict(expected_timeline_document), sort_keys=True, ensure_ascii=False
+        )
+        actual_json = json.dumps(timeline_document, sort_keys=True, ensure_ascii=False)
+        if actual_json != expected_json:
+            problems.append(
+                f"{TIMELINE_PLAYABLE_URL}: payload differs from the supplied timeline document"
+            )
+    problems.extend(validate_package_references(manifest, timeline_document))
+    problems.extend(
+        _diagnostic_problems(timeline_document.get("diagnostics", ()), TIMELINE_PLAYABLE_URL)
+    )
+    _append_timeline_source_bundle_problems(timeline_document, source_bundle_names, problems)
+    _append_animation_identity_problems(
+        timeline_document, artifact_by_url, animation_documents, problems
+    )
+
+
 def _validate_timeline_payload(
     manifest: Mapping[str, Any],
     artifact_by_url: Mapping[str, PackageArtifact],
@@ -403,38 +442,30 @@ def _validate_timeline_payload(
         except (TypeError, ValueError) as exc:
             problems.append(f"{TIMELINE_PLAYABLE_URL}: invalid timeline artifact: {exc}")
         if timeline_document is not None:
-            if timeline_document["package_id"] != manifest["package_id"]:
-                problems.append(f"{TIMELINE_PLAYABLE_URL}: package_id does not match manifest")
-            timeline_bundle_name = timeline_document.get("bundle_name")
-            if (
-                not isinstance(timeline_bundle_name, str)
-                or timeline_bundle_name not in source_bundle_names
-            ):
-                problems.append(
-                    f"{TIMELINE_PLAYABLE_URL}: timeline bundle is absent from source_bundles"
-                )
-            if expected_timeline_document is not None:
-                expected_json = json.dumps(
-                    dict(expected_timeline_document), sort_keys=True, ensure_ascii=False
-                )
-                actual_json = json.dumps(timeline_document, sort_keys=True, ensure_ascii=False)
-                if actual_json != expected_json:
-                    problems.append(
-                        f"{TIMELINE_PLAYABLE_URL}: payload differs from the supplied timeline document"
-                    )
-            problems.extend(validate_package_references(manifest, timeline_document))
-            problems.extend(
-                _diagnostic_problems(
-                    timeline_document.get("diagnostics", ()), TIMELINE_PLAYABLE_URL
-                )
-            )
-            _append_timeline_source_bundle_problems(
-                timeline_document, source_bundle_names, problems
-            )
-            _append_animation_identity_problems(
-                timeline_document, artifact_by_url, animation_documents, problems
+            _append_timeline_document_problems(
+                manifest,
+                timeline_document,
+                artifact_by_url,
+                animation_documents,
+                source_bundle_names,
+                expected_timeline_document,
+                problems,
             )
     return problems
+
+
+def _sum_export_finding_severity_counts(
+    root_id: str, code: str, severity_counts: Mapping[str, Any], problems: list[str]
+) -> int:
+    total = 0
+    for severity, severity_count in severity_counts.items():
+        if severity not in SEVERITIES or type(severity_count) is not int or severity_count < 0:
+            problems.append(f"GLB root {root_id}: invalid finding severity count for {code}")
+            continue
+        total += severity_count
+        if severity == "error" and severity_count:
+            problems.append(f"GLB root {root_id}: error finding {code} present")
+    return total
 
 
 def _validate_export_finding_counts(
@@ -453,14 +484,7 @@ def _validate_export_finding_counts(
         ):
             problems.append(f"GLB root {root_id}: invalid finding count for {code}")
             continue
-        total = 0
-        for severity, severity_count in severity_counts.items():
-            if severity not in SEVERITIES or type(severity_count) is not int or severity_count < 0:
-                problems.append(f"GLB root {root_id}: invalid finding severity count for {code}")
-                continue
-            total += severity_count
-            if severity == "error" and severity_count:
-                problems.append(f"GLB root {root_id}: error finding {code} present")
+        total = _sum_export_finding_severity_counts(root_id, code, severity_counts, problems)
         if total != count:
             problems.append(f"GLB root {root_id}: finding severity totals disagree for {code}")
     for code in set(findings_by_severity) - set(findings):
@@ -683,6 +707,24 @@ def _validate_glb_roots(
     return problems, glb_reference_counts, export_reference_counts
 
 
+def _append_artifact_reference_problems(
+    artifact: PackageArtifact,
+    glb_reference_counts: Counter[str],
+    export_reference_counts: Counter[str],
+    problems: list[str],
+) -> None:
+    if _is_glb_artifact(artifact):
+        if artifact.kind != GLB_ARTIFACT_KIND:
+            problems.append(f"GLB artifact {artifact.url}: unexpected artifact kind")
+        if glb_reference_counts[artifact.url] != 1:
+            problems.append(f"unreferenced GLB artifact: {artifact.url}")
+    if _is_export_manifest_artifact(artifact):
+        if artifact.kind != GLB_EXPORT_MANIFEST_KIND:
+            problems.append(f"export manifest {artifact.url}: unexpected artifact kind")
+        if export_reference_counts[artifact.url] != 1:
+            problems.append(f"unreferenced export manifest artifact: {artifact.url}")
+
+
 def _validate_payload_artifact_references(
     artifacts: Sequence[PackageArtifact],
     glb_reference_counts: Counter[str],
@@ -690,16 +732,9 @@ def _validate_payload_artifact_references(
 ) -> list[str]:
     problems: list[str] = []
     for artifact in artifacts:
-        if _is_glb_artifact(artifact):
-            if artifact.kind != GLB_ARTIFACT_KIND:
-                problems.append(f"GLB artifact {artifact.url}: unexpected artifact kind")
-            if glb_reference_counts[artifact.url] != 1:
-                problems.append(f"unreferenced GLB artifact: {artifact.url}")
-        if _is_export_manifest_artifact(artifact):
-            if artifact.kind != GLB_EXPORT_MANIFEST_KIND:
-                problems.append(f"export manifest {artifact.url}: unexpected artifact kind")
-            if export_reference_counts[artifact.url] != 1:
-                problems.append(f"unreferenced export manifest artifact: {artifact.url}")
+        _append_artifact_reference_problems(
+            artifact, glb_reference_counts, export_reference_counts, problems
+        )
     for url, count in glb_reference_counts.items():
         if count != 1:
             problems.append(f"GLB artifact URL {url} is referenced {count} times")
@@ -906,6 +941,40 @@ def _validate_package_timeline_section(value: Mapping[str, Any]) -> None:
         raise ValueError(f"timeline section must point at {TIMELINE_PLAYABLE_URL}")
 
 
+def _validate_package_glb_root_record(record: Any, root_ids: set[str]) -> None:
+    if not isinstance(record, dict) or set(record) != GLB_ROOT_SECTION_FIELDS:
+        raise ValueError(f"glb_root records must have fields {sorted(GLB_ROOT_SECTION_FIELDS)}")
+    if not isinstance(record["root_id"], str) or not record["root_id"]:
+        raise ValueError("GLB root root_id must be a non-empty string")
+    if record["root_id"] in root_ids:
+        raise ValueError(f"duplicate GLB root_id: {record['root_id']}")
+    root_ids.add(record["root_id"])
+    if not isinstance(record["bundle_name"], str) or not record["bundle_name"]:
+        raise ValueError("GLB root bundle_name must be a non-empty string")
+    if type(record["file_index"]) is not int or type(record["path_id"]) is not int:
+        raise ValueError("GLB root file_index and path_id must be integers")
+
+
+def _validate_publishable_package_glb_root(
+    record: Mapping[str, Any],
+    artifacts_by_url: Mapping[str, Mapping[str, Any]],
+    source_bundle_names: set[str],
+) -> None:
+    glb_artifact = artifacts_by_url.get(record["glb_url"])
+    export_manifest = artifacts_by_url.get(record["export_manifest_url"])
+    if glb_artifact is None or export_manifest is None:
+        raise ValueError(
+            f"publishable GLB root {record['root_id']} must reference declared GLB "
+            "and export-manifest artifacts"
+        )
+    if glb_artifact["kind"] != GLB_ARTIFACT_KIND:
+        raise ValueError(f"GLB root {record['root_id']} has an unexpected GLB artifact kind")
+    if export_manifest["kind"] != GLB_EXPORT_MANIFEST_KIND:
+        raise ValueError(f"GLB root {record['root_id']} has an unexpected export manifest kind")
+    if record["bundle_name"] not in source_bundle_names:
+        raise ValueError(f"GLB root {record['root_id']} bundle is absent from source_bundles")
+
+
 def _validate_package_glb_roots(
     value: Mapping[str, Any],
     artifacts_by_url: Mapping[str, Mapping[str, Any]],
@@ -917,41 +986,13 @@ def _validate_package_glb_roots(
     export_references: Counter[str] = Counter()
     root_ids: set[str] = set()
     for record in value["glb_roots"]:
-        if not isinstance(record, dict) or set(record) != GLB_ROOT_SECTION_FIELDS:
-            raise ValueError(f"glb_root records must have fields {sorted(GLB_ROOT_SECTION_FIELDS)}")
-        if not isinstance(record["root_id"], str) or not record["root_id"]:
-            raise ValueError("GLB root root_id must be a non-empty string")
-        if record["root_id"] in root_ids:
-            raise ValueError(f"duplicate GLB root_id: {record['root_id']}")
-        root_ids.add(record["root_id"])
-        if not isinstance(record["bundle_name"], str) or not record["bundle_name"]:
-            raise ValueError("GLB root bundle_name must be a non-empty string")
-        if type(record["file_index"]) is not int or type(record["path_id"]) is not int:
-            raise ValueError("GLB root file_index and path_id must be integers")
+        _validate_package_glb_root_record(record, root_ids)
         safe_relative_path(record["glb_url"])
         safe_relative_path(record["export_manifest_url"])
         glb_references[record["glb_url"]] += 1
         export_references[record["export_manifest_url"]] += 1
         if value["publishable"]:
-            glb_artifact = artifacts_by_url.get(record["glb_url"])
-            export_manifest = artifacts_by_url.get(record["export_manifest_url"])
-            if glb_artifact is None or export_manifest is None:
-                raise ValueError(
-                    f"publishable GLB root {record['root_id']} must reference declared GLB "
-                    "and export-manifest artifacts"
-                )
-            if glb_artifact["kind"] != GLB_ARTIFACT_KIND:
-                raise ValueError(
-                    f"GLB root {record['root_id']} has an unexpected GLB artifact kind"
-                )
-            if export_manifest["kind"] != GLB_EXPORT_MANIFEST_KIND:
-                raise ValueError(
-                    f"GLB root {record['root_id']} has an unexpected export manifest kind"
-                )
-            if record["bundle_name"] not in source_bundle_names:
-                raise ValueError(
-                    f"GLB root {record['root_id']} bundle is absent from source_bundles"
-                )
+            _validate_publishable_package_glb_root(record, artifacts_by_url, source_bundle_names)
     return glb_references, export_references
 
 
@@ -1000,31 +1041,35 @@ def validate_package_manifest(value: Any) -> dict[str, Any]:
     return value
 
 
+def _validate_artifact_record(record: Any, seen_urls: set[str]) -> None:
+    if not isinstance(record, dict) or set(record) != ARTIFACT_FIELDS:
+        raise ValueError(f"artifact records must have fields {sorted(ARTIFACT_FIELDS)}")
+    url = record["url"]
+    safe_relative_path(url)
+    if url == PACKAGE_MANIFEST_URL:
+        raise ValueError(f"{PACKAGE_MANIFEST_URL} is reserved and cannot be an artifact URL")
+    if not isinstance(record["kind"], str) or not record["kind"]:
+        raise ValueError(f"artifact {url} kind must be a non-empty string")
+    if url in seen_urls:
+        raise ValueError(f"duplicate artifact URL: {url}")
+    seen_urls.add(url)
+    sha256 = record["sha256"]
+    if (
+        not isinstance(sha256, str)
+        or len(sha256) != 64
+        or any(ch not in "0123456789abcdef" for ch in sha256)
+    ):
+        raise ValueError(f"artifact {url} sha256 must be 64 lowercase hex chars")
+    if type(record["byte_length"]) is not int or record["byte_length"] <= 0:
+        raise ValueError(f"artifact {url} byte_length must be a positive integer")
+
+
 def _validate_artifact_records(records: Any) -> None:
     if not isinstance(records, list) or not records:
         raise ValueError("package manifest.artifacts must be a non-empty list")
     seen_urls: set[str] = set()
     for record in records:
-        if not isinstance(record, dict) or set(record) != ARTIFACT_FIELDS:
-            raise ValueError(f"artifact records must have fields {sorted(ARTIFACT_FIELDS)}")
-        url = record["url"]
-        safe_relative_path(url)
-        if url == PACKAGE_MANIFEST_URL:
-            raise ValueError(f"{PACKAGE_MANIFEST_URL} is reserved and cannot be an artifact URL")
-        if not isinstance(record["kind"], str) or not record["kind"]:
-            raise ValueError(f"artifact {url} kind must be a non-empty string")
-        if url in seen_urls:
-            raise ValueError(f"duplicate artifact URL: {url}")
-        seen_urls.add(url)
-        sha256 = record["sha256"]
-        if (
-            not isinstance(sha256, str)
-            or len(sha256) != 64
-            or any(ch not in "0123456789abcdef" for ch in sha256)
-        ):
-            raise ValueError(f"artifact {url} sha256 must be 64 lowercase hex chars")
-        if type(record["byte_length"]) is not int or record["byte_length"] <= 0:
-            raise ValueError(f"artifact {url} byte_length must be a positive integer")
+        _validate_artifact_record(record, seen_urls)
 
 
 def serialize_package_manifest(manifest: Mapping[str, Any]) -> bytes:
@@ -1175,6 +1220,38 @@ def publish_package(
     uploader(PACKAGE_MANIFEST_URL, serialize_package_manifest(manifest))
 
 
+def _union_composite_artifacts(
+    children: Sequence[Mapping[str, Any]], conflicts: list[str]
+) -> dict[str, dict[str, Any]]:
+    artifact_by_url: dict[str, dict[str, Any]] = {}
+    for child in children:
+        for record in child["artifacts"]:
+            existing = artifact_by_url.get(record["url"])
+            if existing is None:
+                artifact_by_url[record["url"]] = dict(record)
+            elif existing["sha256"] != record["sha256"]:
+                conflicts.append(
+                    f"{record['url']}: {child['package_id']} conflicts with an earlier child"
+                )
+    return artifact_by_url
+
+
+def _union_composite_source_bundles(
+    children: Sequence[Mapping[str, Any]], conflicts: list[str]
+) -> dict[str, dict[str, Any]]:
+    bundle_records: dict[str, dict[str, Any]] = {}
+    for child in children:
+        for record in child["source_bundles"]:
+            key = str(record.get("bundle_name"))
+            checksum = record.get("sha256", record.get("checksum_value"))
+            entry = bundle_records.setdefault(key, {**dict(record), "provided_by": []})
+            if entry.get("sha256", entry.get("checksum_value")) != checksum:
+                conflicts.append(f"bundle {key}: checksum differs between children")
+            if child["package_id"] not in entry["provided_by"]:
+                entry["provided_by"].append(child["package_id"])
+    return bundle_records
+
+
 def build_composite_manifest(
     *,
     package_id: str,
@@ -1197,27 +1274,9 @@ def build_composite_manifest(
     if len(set(child_ids)) != len(child_ids):
         raise ValueError(f"composite child package ids must be unique: {child_ids}")
 
-    artifact_by_url: dict[str, dict[str, Any]] = {}
     conflicts: list[str] = []
-    for child in children:
-        for record in child["artifacts"]:
-            existing = artifact_by_url.get(record["url"])
-            if existing is None:
-                artifact_by_url[record["url"]] = dict(record)
-            elif existing["sha256"] != record["sha256"]:
-                conflicts.append(
-                    f"{record['url']}: {child['package_id']} conflicts with an earlier child"
-                )
-    bundle_records: dict[str, dict[str, Any]] = {}
-    for child in children:
-        for record in child["source_bundles"]:
-            key = str(record.get("bundle_name"))
-            checksum = record.get("sha256", record.get("checksum_value"))
-            entry = bundle_records.setdefault(key, {**dict(record), "provided_by": []})
-            if entry.get("sha256", entry.get("checksum_value")) != checksum:
-                conflicts.append(f"bundle {key}: checksum differs between children")
-            if child["package_id"] not in entry["provided_by"]:
-                entry["provided_by"].append(child["package_id"])
+    artifact_by_url = _union_composite_artifacts(children, conflicts)
+    bundle_records = _union_composite_source_bundles(children, conflicts)
     incomplete = [
         f"{child['package_id']}: {reason}"
         for child in children

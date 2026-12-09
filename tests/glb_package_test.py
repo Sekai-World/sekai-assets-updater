@@ -953,3 +953,341 @@ def test_composite_conflicts_and_unpublishable_children_propagate() -> None:
             child_manifests=[first, first],
             conversion_metadata=CONVERSION_METADATA,
         )
+
+
+def test_timeline_source_bundle_problems_preserve_order_and_skips() -> None:
+    from updater.extract.glb.package import _append_timeline_source_bundle_problems
+
+    document = {
+        "tracks": [
+            "not-a-track",
+            {
+                "clips": [
+                    "not-a-clip",
+                    {
+                        "asset": {"resolved": True, "bundle_name": "missing"},
+                        "resolved_references": [
+                            "not-a-reference",
+                            {"resolved": True, "bundle_name": 3},
+                            {"resolved": False, "bundle_name": "missing"},
+                            {"resolved": True, "bundle_name": "ok"},
+                        ],
+                    },
+                    {"asset": {"resolved": True, "bundle_name": "ok"}},
+                    {"asset": {"resolved": False, "bundle_name": None}},
+                ]
+            },
+            {"clips": [{"asset": "not-an-asset", "resolved_references": [{"resolved": True}]}]},
+        ],
+        "animation_references": [
+            "not-a-reference",
+            {"bundle_name": None},
+            {"bundle_name": "ok"},
+            {"bundle_name": "gone"},
+        ],
+    }
+    problems = ["existing"]
+    _append_timeline_source_bundle_problems(document, {"ok"}, problems)
+    assert problems == [
+        "existing",
+        "clip asset bundle 'missing' is absent from source_bundles",
+        "resolved reference bundle 3 is absent from source_bundles",
+        "resolved reference bundle None is absent from source_bundles",
+        "animation reference bundle None is absent from source_bundles",
+        "animation reference bundle 'gone' is absent from source_bundles",
+    ]
+
+
+def test_timeline_payload_problems_for_kind_json_bundle_and_drift() -> None:
+    import json
+
+    from updater.extract.glb.package import _validate_timeline_payload
+
+    manifest = _manifest()
+    document = _timeline_document()
+    artifacts = {artifact.url: artifact for artifact in _artifacts(timeline_document=document)}
+
+    assert _validate_timeline_payload(manifest, {}, {}, set(), None) == [
+        f"{TIMELINE_PLAYABLE_URL}: missing required timeline artifact"
+    ]
+    wrong_kind = {TIMELINE_PLAYABLE_URL: PackageArtifact(TIMELINE_PLAYABLE_URL, "glb", b"{}")}
+    assert _validate_timeline_payload(manifest, wrong_kind, {}, set(), None) == [
+        f"{TIMELINE_PLAYABLE_URL}: unexpected artifact kind"
+    ]
+    not_json = {
+        TIMELINE_PLAYABLE_URL: PackageArtifact(
+            TIMELINE_PLAYABLE_URL, "timeline_playable_document", b"not json"
+        )
+    }
+    problems = _validate_timeline_payload(manifest, not_json, {}, set(), None)
+    assert len(problems) == 1
+    assert problems[0].startswith(f"{TIMELINE_PLAYABLE_URL}: invalid timeline artifact: ")
+
+    altered = json.loads(json.dumps(document))
+    altered["duration"] = 9.0
+    assert _validate_timeline_payload(manifest, artifacts, {}, {"motion/bundle"}, altered) == [
+        f"{TIMELINE_PLAYABLE_URL}: timeline bundle is absent from source_bundles",
+        f"{TIMELINE_PLAYABLE_URL}: payload differs from the supplied timeline document",
+        "clip asset bundle 'timeline/bundle' is absent from source_bundles",
+    ]
+
+
+def test_export_finding_count_problems_preserve_order() -> None:
+    from updater.extract.glb.package import _validate_export_finding_counts
+
+    findings = {"a": 2, 5: 1, "b": -1, "c": 1, "d": 3, "e": 1, "g": 0}
+    findings_by_severity = {
+        "a": {"info": 1, "error": 1},
+        5: {},
+        "b": {},
+        "c": "not-a-mapping",
+        "d": {"bogus": 1, "warning": 2},
+        "e": {"warning": True},
+        "g": {"error": 0},
+        "f": {},
+    }
+    problems: list[str] = []
+    _validate_export_finding_counts("root", findings, findings_by_severity, problems)
+    assert problems == [
+        "GLB root root: error finding a present",
+        "GLB root root: invalid finding count for 5",
+        "GLB root root: invalid finding count for b",
+        "GLB root root: invalid finding count for c",
+        "GLB root root: invalid finding severity count for d",
+        "GLB root root: finding severity totals disagree for d",
+        "GLB root root: invalid finding severity count for e",
+        "GLB root root: finding severity totals disagree for e",
+        "GLB root root: severity summary has undeclared finding f",
+    ]
+
+
+def test_payload_artifact_reference_problems_preserve_order() -> None:
+    from collections import Counter
+
+    from updater.extract.glb.package import _validate_payload_artifact_references
+
+    artifacts = [
+        PackageArtifact("glb/a.glb", "wrong", b"x"),
+        PackageArtifact("glb/b.glb", "glb", b"x"),
+        PackageArtifact("export_manifests/a.json", "wrong", b"x"),
+        PackageArtifact("export_manifests/b.json", "glb_export_manifest", b"x"),
+        PackageArtifact("export_manifests/x.json", "glb", b"x"),
+    ]
+    glb_counts = Counter({"glb/b.glb": 1, "glb/c.glb": 2})
+    export_counts = Counter({"export_manifests/b.json": 1, "export_manifests/c.json": 0})
+    assert _validate_payload_artifact_references(artifacts, glb_counts, export_counts) == [
+        "GLB artifact glb/a.glb: unexpected artifact kind",
+        "unreferenced GLB artifact: glb/a.glb",
+        "export manifest export_manifests/a.json: unexpected artifact kind",
+        "unreferenced export manifest artifact: export_manifests/a.json",
+        "unreferenced GLB artifact: export_manifests/x.json",
+        "export manifest export_manifests/x.json: unexpected artifact kind",
+        "unreferenced export manifest artifact: export_manifests/x.json",
+        "GLB artifact URL glb/c.glb is referenced 2 times",
+        "export manifest URL export_manifests/c.json is referenced 0 times",
+    ]
+
+
+_GOOD_ARTIFACT_RECORD = {"url": "glb/a.glb", "kind": "glb", "sha256": "a" * 64, "byte_length": 1}
+
+
+@pytest.mark.parametrize(
+    ("records", "message"),
+    [
+        ([], "package manifest.artifacts must be a non-empty list"),
+        ("records", "package manifest.artifacts must be a non-empty list"),
+        ([{"url": "a"}], "artifact records must have fields"),
+        (
+            [{**_GOOD_ARTIFACT_RECORD, "url": PACKAGE_MANIFEST_URL, "kind": ""}],
+            f"{PACKAGE_MANIFEST_URL} is reserved and cannot be an artifact URL",
+        ),
+        (
+            [{**_GOOD_ARTIFACT_RECORD, "kind": "", "sha256": "bad"}],
+            "artifact glb/a.glb kind must be a non-empty string",
+        ),
+        (
+            [_GOOD_ARTIFACT_RECORD, {**_GOOD_ARTIFACT_RECORD, "sha256": "bad"}],
+            "duplicate artifact URL: glb/a.glb",
+        ),
+        (
+            [{**_GOOD_ARTIFACT_RECORD, "sha256": "A" * 64, "byte_length": 0}],
+            "artifact glb/a.glb sha256 must be 64 lowercase hex chars",
+        ),
+        (
+            [{**_GOOD_ARTIFACT_RECORD, "byte_length": 0}],
+            "artifact glb/a.glb byte_length must be a positive integer",
+        ),
+        (
+            [{**_GOOD_ARTIFACT_RECORD, "byte_length": True}],
+            "artifact glb/a.glb byte_length must be a positive integer",
+        ),
+    ],
+)
+def test_artifact_record_validation_precedence(records, message) -> None:
+    import re
+
+    from updater.extract.glb.package import _validate_artifact_records
+
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}"):
+        _validate_artifact_records(records)
+
+
+_GOOD_GLB_ROOT = {
+    "root_id": "r",
+    "bundle_name": "b",
+    "file_index": 0,
+    "path_id": 1,
+    "container_path": "c",
+    "glb_url": "glb/r.glb",
+    "export_manifest_url": "export_manifests/r.json",
+}
+_GLB_ROOT_ARTIFACTS = {
+    "glb/r.glb": {"kind": "glb"},
+    "export_manifests/r.json": {"kind": "glb_export_manifest"},
+}
+
+
+@pytest.mark.parametrize(
+    ("glb_roots", "publishable", "artifacts", "message"),
+    [
+        ({}, False, {}, "package manifest.glb_roots must be a list"),
+        ([{"root_id": "r"}], False, {}, "glb_root records must have fields"),
+        (
+            [{**_GOOD_GLB_ROOT, "root_id": "", "bundle_name": ""}],
+            False,
+            {},
+            "GLB root root_id must be a non-empty string",
+        ),
+        (
+            [_GOOD_GLB_ROOT, {**_GOOD_GLB_ROOT, "bundle_name": ""}],
+            False,
+            {},
+            "duplicate GLB root_id: r",
+        ),
+        (
+            [{**_GOOD_GLB_ROOT, "bundle_name": "", "file_index": "0"}],
+            False,
+            {},
+            "GLB root bundle_name must be a non-empty string",
+        ),
+        (
+            [{**_GOOD_GLB_ROOT, "path_id": True, "glb_url": "../x"}],
+            False,
+            {},
+            "GLB root file_index and path_id must be integers",
+        ),
+        (
+            [_GOOD_GLB_ROOT],
+            True,
+            {"glb/r.glb": {"kind": "glb"}},
+            "publishable GLB root r must reference declared GLB and export-manifest artifacts",
+        ),
+        (
+            [{**_GOOD_GLB_ROOT, "bundle_name": "missing"}],
+            True,
+            {**_GLB_ROOT_ARTIFACTS, "glb/r.glb": {"kind": "x"}},
+            "GLB root r has an unexpected GLB artifact kind",
+        ),
+        (
+            [{**_GOOD_GLB_ROOT, "bundle_name": "missing"}],
+            True,
+            {**_GLB_ROOT_ARTIFACTS, "export_manifests/r.json": {"kind": "x"}},
+            "GLB root r has an unexpected export manifest kind",
+        ),
+        (
+            [{**_GOOD_GLB_ROOT, "bundle_name": "missing"}],
+            True,
+            _GLB_ROOT_ARTIFACTS,
+            "GLB root r bundle is absent from source_bundles",
+        ),
+    ],
+)
+def test_package_glb_root_validation_precedence(glb_roots, publishable, artifacts, message) -> None:
+    import re
+
+    from updater.extract.glb.package import _validate_package_glb_roots
+
+    value = {"glb_roots": glb_roots, "publishable": publishable}
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}"):
+        _validate_package_glb_roots(value, artifacts, {"b"})
+
+
+def test_package_glb_root_validation_counts_references() -> None:
+    from collections import Counter
+
+    from updater.extract.glb.package import _validate_package_glb_roots
+
+    second = {**_GOOD_GLB_ROOT, "root_id": "s", "export_manifest_url": "export_manifests/s.json"}
+    value = {"glb_roots": [_GOOD_GLB_ROOT, second], "publishable": False}
+    assert _validate_package_glb_roots(value, {}, set()) == (
+        Counter({"glb/r.glb": 2}),
+        Counter({"export_manifests/r.json": 1, "export_manifests/s.json": 1}),
+    )
+
+
+def test_composite_reports_artifact_then_bundle_conflicts_in_order() -> None:
+    import json
+
+    first = _manifest()
+    second = build_release_manifest(
+        package_id="pkg/mc_y",
+        purpose="timeline3d",
+        profile="timeline3d",
+        unity_version="2022.3.21f1",
+        adapter_version="test-1",
+        source_bundles=[
+            {"bundle_name": "timeline/bundle", "sha256": "d" * 64},
+            {"bundle_name": "other/bundle", "sha256": "c" * 64},
+        ],
+        artifacts=[
+            PackageArtifact(url=glb_artifact_url("root_a"), kind="glb", payload=b"different"),
+            PackageArtifact(
+                url=TIMELINE_PLAYABLE_URL,
+                kind="timeline_playable_document",
+                payload=json.dumps(_timeline_document()).encode("utf-8"),
+            ),
+        ],
+        timeline_document=_timeline_document(),
+        glb_roots=[],
+        conversion_metadata=CONVERSION_METADATA,
+        diagnostics=[],
+        incomplete_reasons=["x"],
+    )
+    composite = build_composite_manifest(
+        package_id="pkg/composite",
+        child_manifests=[first, second],
+        conversion_metadata=CONVERSION_METADATA,
+    )
+    assert composite["incomplete_reasons"][-3:] == [
+        "glb/root_a.glb: pkg/mc_y conflicts with an earlier child",
+        "timeline.playable.json: pkg/mc_y conflicts with an earlier child",
+        "bundle timeline/bundle: checksum differs between children",
+    ]
+    assert composite["incomplete_reasons"][:2] == [
+        "composite publication is not implemented; no namespace-safe composite publisher exists",
+        "pkg/mc_y: x",
+    ]
+    assert [
+        (record["bundle_name"], record["sha256"][0], record["provided_by"])
+        for record in composite["source_bundles"]
+    ] == [
+        ("motion/bundle", "b", ["pkg/mc_x"]),
+        ("other/bundle", "c", ["pkg/mc_y"]),
+        ("timeline/bundle", "a", ["pkg/mc_x", "pkg/mc_y"]),
+    ]
+    assert [record["url"] for record in composite["artifacts"]] == [
+        "animation/motion_bundle/1/400/dance_loop.json",
+        "export_manifests/root_a.json",
+        "glb/root_a.glb",
+        "timeline.playable.json",
+    ]
+    assert next(
+        record for record in composite["artifacts"] if record["url"] == "glb/root_a.glb"
+    ) == next(record for record in first["artifacts"] if record["url"] == "glb/root_a.glb")
+
+    with pytest.raises(ValueError, match="composite requires at least one child package"):
+        build_composite_manifest(
+            package_id="pkg/composite",
+            child_manifests=[],
+            conversion_metadata=CONVERSION_METADATA,
+        )
