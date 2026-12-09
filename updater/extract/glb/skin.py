@@ -337,6 +337,42 @@ class BindingSkinWeightsProvider:
         )
 
 
+def _checked_skin_weight_total(offset: int, weights: tuple[float, ...]) -> float:
+    if any(not math.isfinite(weight) or weight < 0.0 for weight in weights):
+        raise ValueError(f"vertex {offset // 16} has non-finite or negative weights")
+    total = sum(weights)
+    if total <= 0.0:
+        raise ValueError(f"vertex {offset // 16} has zero total weight")
+    if abs(total - 1.0) > _WEIGHT_SUM_TOLERANCE:
+        raise ValueError(
+            f"vertex {offset // 16} weights sum to {total}, outside normalization tolerance"
+        )
+    return total
+
+
+def _normalized_skin_indices(
+    offset: int, indices: tuple[int, ...], weights: tuple[float, ...], bone_count: int
+) -> list[int]:
+    normalized_indices: list[int] = []
+    for index, weight in zip(indices, weights, strict=True):
+        # Weights are already finite and non-negative here, so ``<= 0.0``
+        # selects exactly the unused (zero or negative-zero) influence slots.
+        if weight <= 0.0:
+            normalized_indices.append(0)
+            continue
+        if index >= bone_count:
+            raise ValueError(
+                f"vertex {offset // 16} positive-weight bone index {index} "
+                f"is outside {bone_count} renderer bones"
+            )
+        if index > _UINT16_MAX:
+            raise ValueError(
+                f"vertex {offset // 16} positive-weight bone index {index} exceeds uint16"
+            )
+        normalized_indices.append(index)
+    return normalized_indices
+
+
 def _decode_skin_streams(
     vertex_count: int,
     bone_count: int,
@@ -368,33 +404,8 @@ def _decode_skin_streams(
     for offset in range(0, expected_bytes, 16):
         weights = struct.unpack_from("<4f", weights_data, offset)
         indices = struct.unpack_from("<4I", indices_data, offset)
-        if any(not math.isfinite(weight) or weight < 0.0 for weight in weights):
-            raise ValueError(f"vertex {offset // 16} has non-finite or negative weights")
-        total = sum(weights)
-        if total <= 0.0:
-            raise ValueError(f"vertex {offset // 16} has zero total weight")
-        if abs(total - 1.0) > _WEIGHT_SUM_TOLERANCE:
-            raise ValueError(
-                f"vertex {offset // 16} weights sum to {total}, outside normalization tolerance"
-            )
-
-        normalized_indices: list[int] = []
-        for index, weight in zip(indices, weights, strict=True):
-            # Weights are already finite and non-negative here, so ``<= 0.0``
-            # selects exactly the unused (zero or negative-zero) influence slots.
-            if weight <= 0.0:
-                normalized_indices.append(0)
-                continue
-            if index >= bone_count:
-                raise ValueError(
-                    f"vertex {offset // 16} positive-weight bone index {index} "
-                    f"is outside {bone_count} renderer bones"
-                )
-            if index > _UINT16_MAX:
-                raise ValueError(
-                    f"vertex {offset // 16} positive-weight bone index {index} exceeds uint16"
-                )
-            normalized_indices.append(index)
+        total = _checked_skin_weight_total(offset, weights)
+        normalized_indices = _normalized_skin_indices(offset, indices, weights, bone_count)
         vertex_joints.append(tuple(normalized_indices))
         vertex_weights.append(tuple(weight / total for weight in weights))
 
