@@ -27,6 +27,21 @@ _REMOTE = "target"
 _SECRET = "test-only-secret-must-not-be-logged"
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_rclone_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the host's own cloud variables out of every test.
+
+    The writer correctly refuses to start while any ``RCLONE_*`` or cloud-prefixed
+    variable is set, and hosted CI runners export some (for example
+    ``AZURE_EXTENSION_DIR``). Tests that exercise that refusal set their own
+    variables after this fixture has run.
+    """
+    for name in list(os.environ):
+        upper = name.upper()
+        if upper.startswith("RCLONE_") or upper.startswith(rclone_module._CLOUD_ENV_PREFIXES):
+            monkeypatch.delenv(name)
+
+
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
