@@ -444,6 +444,18 @@ def test_binding_provider_rejects_positive_joint_indices_above_uint16() -> None:
         )
 
 
+def test_decode_skin_streams_normalizes_unused_slots_including_negative_zero() -> None:
+    joints, weights = _decode_skin_streams(
+        1,
+        2,
+        struct.pack("<4I", 1, 0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD),
+        struct.pack("<4f", 1.0, 0.0, -0.0, 0.0),
+    )
+
+    assert joints == ((1, 0, 0, 0),)
+    assert weights == ((1.0, 0.0, 0.0, 0.0),)
+
+
 def test_skeleton_resolves_cross_file_fathers_and_caches_full_identity() -> None:
     environment = unity_rs_adapter.UnityRsEnvironment(_CrossFileSkinStudio())
     table = _table(environment, serialized_externals={0: ("OTHER",), 1: ("CAB-a",)})

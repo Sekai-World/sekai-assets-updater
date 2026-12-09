@@ -290,7 +290,7 @@ def _validate_animation_payloads(
             continue
         try:
             animation_document = validate_animation_artifact(json.loads(artifact.payload))
-        except (TypeError, ValueError, UnicodeDecodeError) as exc:
+        except (TypeError, ValueError) as exc:
             problems.append(f"animation artifact {artifact.url}: invalid artifact: {exc}")
             continue
         animation_documents[artifact.url] = animation_document
@@ -400,7 +400,7 @@ def _validate_timeline_payload(
     else:
         try:
             timeline_document = validate_timeline_document(json.loads(timeline_artifact.payload))
-        except (TypeError, ValueError, UnicodeDecodeError) as exc:
+        except (TypeError, ValueError) as exc:
             problems.append(f"{TIMELINE_PLAYABLE_URL}: invalid timeline artifact: {exc}")
         if timeline_document is not None:
             if timeline_document["package_id"] != manifest["package_id"]:

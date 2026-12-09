@@ -178,9 +178,7 @@ def parse_obj_mesh(obj_bytes: bytes) -> dict[str, Any]:
         if parts[0] == "f":
             # Reversed winding: (a, b, c) becomes (a, c, b) after mirroring.
             for k in range(1, len(corners) - 1):
-                indices.append(corners[0])
-                indices.append(corners[k + 1])
-                indices.append(corners[k])
+                indices.extend((corners[0], corners[k + 1], corners[k]))
     if any(
         not math.isfinite(value)
         for channel in (positions, normals, texcoords)

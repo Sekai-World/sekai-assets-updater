@@ -380,7 +380,9 @@ def _decode_skin_streams(
 
         normalized_indices: list[int] = []
         for index, weight in zip(indices, weights, strict=True):
-            if weight == 0.0:
+            # Weights are already finite and non-negative here, so ``<= 0.0``
+            # selects exactly the unused (zero or negative-zero) influence slots.
+            if weight <= 0.0:
                 normalized_indices.append(0)
                 continue
             if index >= bone_count:
