@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from typing import Dict, List, Tuple
 
+from updater.net.app_version import get_cdn_app_version
 from updater.net.urls import format_url_template, get_template_placeholders
 from updater.state import (
     StateNotFoundError,
@@ -214,11 +215,7 @@ def _build_incremental_download_list(
     placeholders: set[str],
 ) -> list[DownloadItem]:
     if assetver:
-        app_version = (
-            getattr(config, "APP_VERSION_OVERRIDE", None)
-            or game_version_json.get("appVersion")
-            or ""
-        )
+        app_version = get_cdn_app_version(config, game_version_json) or ""
         assert app_version, "App version must be set in game version json or config"
         return [
             (
@@ -263,9 +260,7 @@ def _build_full_download_list(
     placeholders: set[str],
 ) -> list[DownloadItem]:
     asset_hash = game_version_json.get("assetHash", "")
-    app_version = (
-        getattr(config, "APP_VERSION_OVERRIDE", None) or game_version_json.get("appVersion") or ""
-    )
+    app_version = get_cdn_app_version(config, game_version_json) or ""
     assert app_version, "App version must be set in game version json or config"
     url_args = {
         "assetbundleHostHash": assetbundle_host_hash,
