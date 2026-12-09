@@ -717,7 +717,7 @@ async def _kill_and_reap(process: asyncio.subprocess.Process) -> bool:
     while not reaper.done():
         try:
             await asyncio.shield(reaper)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError:  # NOSONAR - deferred until reaped; callers re-raise
             cancelled_during_reap = True
     # Retrieve any exception raised by wait rather than leaving an unobserved task.
     reaper.result()
@@ -744,7 +744,7 @@ async def _spawn_rclone(command: tuple[str, ...]) -> asyncio.subprocess.Process:
         while not spawn.done():
             try:
                 await asyncio.shield(spawn)
-            except asyncio.CancelledError:
+            except asyncio.CancelledError:  # NOSONAR - deferred, re-raised below
                 continue
             except (OSError, ValueError):
                 break
