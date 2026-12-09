@@ -270,19 +270,23 @@ def _resolved_pptrs(
     return records
 
 
+def _invalid_raw_pptr_mapping_paths(value: Mapping[str, Any], field_path: str) -> list[str]:
+    if set(value) == {"m_FileID", "m_PathID"}:
+        if type(value["m_FileID"]) is not int or type(value["m_PathID"]) is not int:
+            return [field_path or "$"]
+        return []
+    invalid = []
+    for key in sorted(value):
+        child_path = f"{field_path}.{key}" if field_path else str(key)
+        invalid.extend(_invalid_raw_pptr_paths(value[key], child_path))
+    return invalid
+
+
 def _invalid_raw_pptr_paths(value: Any, field_path: str = "") -> list[str]:
     """Return paths with PPtr-shaped records whose IDs are not integers."""
 
     if isinstance(value, Mapping):
-        if set(value) == {"m_FileID", "m_PathID"}:
-            if type(value["m_FileID"]) is not int or type(value["m_PathID"]) is not int:
-                return [field_path or "$"]
-            return []
-        invalid = []
-        for key in sorted(value):
-            child_path = f"{field_path}.{key}" if field_path else str(key)
-            invalid.extend(_invalid_raw_pptr_paths(value[key], child_path))
-        return invalid
+        return _invalid_raw_pptr_mapping_paths(value, field_path)
     if isinstance(value, (list, tuple)):
         invalid = []
         for index, item in enumerate(value):
@@ -439,6 +443,38 @@ def _clip_asset_diagnostics(tracks: list[dict[str, Any]]) -> list[TimelineDiagno
     return diagnostics
 
 
+def _add_animation_reference(
+    environment: UnityRsEnvironment,
+    animation_references: dict[tuple[str, int, int], dict[str, Any]],
+    track: dict[str, Any],
+    reference: Mapping[str, Any],
+) -> None:
+    if reference.get("target_class") != "AnimationClip":
+        return
+    key = (
+        reference.get("bundle_name") or "",
+        int(reference.get("target_file_index", 0)),
+        int(reference.get("target_path_id", 0)),
+    )
+    if key not in animation_references:
+        target = environment.object_by_identity(key[1], key[2])
+        animation_references[key] = {
+            "bundle_name": reference.get("bundle_name"),
+            "file_index": key[1],
+            "path_id": key[2],
+            "clip_name": str(getattr(target, "name", None) or ""),
+            "source_track_path_ids": [],
+            "source_tracks": [],
+        }
+    source_list = animation_references[key]["source_track_path_ids"]
+    if track["path_id"] not in source_list:
+        source_list.append(track["path_id"])
+    source_tracks = animation_references[key]["source_tracks"]
+    track_identity = {"file_index": track["file_index"], "path_id": track["path_id"]}
+    if track_identity not in source_tracks:
+        source_tracks.append(track_identity)
+
+
 def _animation_references(
     environment: UnityRsEnvironment,
     tracks: list[dict[str, Any]],
@@ -447,30 +483,7 @@ def _animation_references(
     for track in tracks:
         for clip in track["clips"]:
             for reference in clip["resolved_references"]:
-                if reference.get("target_class") != "AnimationClip":
-                    continue
-                key = (
-                    reference.get("bundle_name") or "",
-                    int(reference.get("target_file_index", 0)),
-                    int(reference.get("target_path_id", 0)),
-                )
-                if key not in animation_references:
-                    target = environment.object_by_identity(key[1], key[2])
-                    animation_references[key] = {
-                        "bundle_name": reference.get("bundle_name"),
-                        "file_index": key[1],
-                        "path_id": key[2],
-                        "clip_name": str(getattr(target, "name", None) or ""),
-                        "source_track_path_ids": [],
-                        "source_tracks": [],
-                    }
-                source_list = animation_references[key]["source_track_path_ids"]
-                if track["path_id"] not in source_list:
-                    source_list.append(track["path_id"])
-                source_tracks = animation_references[key]["source_tracks"]
-                track_identity = {"file_index": track["file_index"], "path_id": track["path_id"]}
-                if track_identity not in source_tracks:
-                    source_tracks.append(track_identity)
+                _add_animation_reference(environment, animation_references, track, reference)
 
     for reference in animation_references.values():
         reference["source_track_path_ids"].sort()
@@ -727,30 +740,32 @@ def load_timeline_document(path) -> dict[str, Any] | None:
         return None
 
 
+def _timeline_diagnostic_record_problems(diagnostic: Any, problems: list[str]) -> None:
+    if not isinstance(diagnostic, Mapping):
+        problems.append(f"invalid timeline diagnostic: {diagnostic!r}")
+        return
+    severity = diagnostic.get("severity")
+    if not isinstance(diagnostic.get("code"), str) or not diagnostic.get("code"):
+        problems.append(f"timeline diagnostic has invalid code: {diagnostic!r}")
+    if not isinstance(diagnostic.get("message"), str):
+        problems.append(f"timeline diagnostic has invalid message: {diagnostic!r}")
+    if severity == "error":
+        if diagnostic.get("code") == DIAG_TRACK_REFERENCE_UNRESOLVED:
+            message = f"unresolved required track: {diagnostic.get('message', '')}"
+        else:
+            message = f"timeline error {diagnostic.get('code')}: {diagnostic.get('message', '')}"
+        problems.append(message)
+    elif severity not in ("info", "warning"):
+        problems.append(f"timeline diagnostic has invalid severity: {diagnostic!r}")
+
+
 def _timeline_diagnostic_problems(document: Mapping[str, Any], problems: list[str]) -> None:
     diagnostics = document.get("diagnostics", ())
     if not isinstance(diagnostics, (list, tuple)):
         problems.append("invalid timeline diagnostics list")
-    else:
-        for diagnostic in diagnostics:
-            if not isinstance(diagnostic, Mapping):
-                problems.append(f"invalid timeline diagnostic: {diagnostic!r}")
-                continue
-            severity = diagnostic.get("severity")
-            if not isinstance(diagnostic.get("code"), str) or not diagnostic.get("code"):
-                problems.append(f"timeline diagnostic has invalid code: {diagnostic!r}")
-            if not isinstance(diagnostic.get("message"), str):
-                problems.append(f"timeline diagnostic has invalid message: {diagnostic!r}")
-            if severity == "error":
-                if diagnostic.get("code") == DIAG_TRACK_REFERENCE_UNRESOLVED:
-                    message = f"unresolved required track: {diagnostic.get('message', '')}"
-                else:
-                    message = (
-                        f"timeline error {diagnostic.get('code')}: {diagnostic.get('message', '')}"
-                    )
-                problems.append(message)
-            elif severity not in ("info", "warning"):
-                problems.append(f"timeline diagnostic has invalid severity: {diagnostic!r}")
+        return
+    for diagnostic in diagnostics:
+        _timeline_diagnostic_record_problems(diagnostic, problems)
 
 
 def _timeline_tracks(
@@ -848,6 +863,53 @@ def _clip_asset_data_pptrs(
     return expected_references
 
 
+def _resolved_reference_target_problems(
+    track_identity: tuple[int, int],
+    display_name: Any,
+    asset: Any,
+    reference: Mapping[str, Any],
+    file_id: int,
+    reference_path_id: int,
+    expected_animation_sources: dict[tuple[str, int, int], set[tuple[int, int]]],
+    problems: list[str],
+) -> None:
+    target_bundle = reference.get("bundle_name")
+    target_file_index = reference.get("target_file_index")
+    target_path_id = reference.get("target_path_id")
+    target_class = reference.get("target_class")
+    if (
+        not isinstance(target_bundle, str)
+        or not target_bundle
+        or type(target_file_index) is not int
+        or type(target_path_id) is not int
+        or not isinstance(target_class, str)
+        or not target_class
+    ):
+        problems.append(
+            f"track {track_identity} clip {display_name!r} "
+            "has an incomplete resolved reference identity"
+        )
+        return
+    if reference_path_id != target_path_id:
+        problems.append(
+            f"track {track_identity} clip {display_name!r} "
+            "has a resolved reference path_id/target_path_id mismatch"
+        )
+    if (
+        file_id == 0
+        and isinstance(asset, Mapping)
+        and type(asset.get("target_file_index")) is int
+        and target_file_index != asset["target_file_index"]
+    ):
+        problems.append(
+            f"track {track_identity} clip {display_name!r} "
+            "has a same-file resolved reference target in a different file"
+        )
+    if target_class == "AnimationClip":
+        animation_key = (target_bundle, target_file_index, target_path_id)
+        expected_animation_sources.setdefault(animation_key, set()).add(track_identity)
+
+
 def _clip_resolved_references(
     track_identity: tuple[int, int],
     display_name: Any,
@@ -889,42 +951,50 @@ def _clip_resolved_references(
             )
             continue
         actual_references[(field_path, file_id, reference_path_id)] += 1
-        target_bundle = reference.get("bundle_name")
-        target_file_index = reference.get("target_file_index")
-        target_path_id = reference.get("target_path_id")
-        target_class = reference.get("target_class")
-        if (
-            not isinstance(target_bundle, str)
-            or not target_bundle
-            or type(target_file_index) is not int
-            or type(target_path_id) is not int
-            or not isinstance(target_class, str)
-            or not target_class
-        ):
-            problems.append(
-                f"track {track_identity} clip {display_name!r} "
-                "has an incomplete resolved reference identity"
-            )
-            continue
-        if reference_path_id != target_path_id:
-            problems.append(
-                f"track {track_identity} clip {display_name!r} "
-                "has a resolved reference path_id/target_path_id mismatch"
-            )
-        if (
-            file_id == 0
-            and isinstance(asset, Mapping)
-            and type(asset.get("target_file_index")) is int
-            and target_file_index != asset["target_file_index"]
-        ):
-            problems.append(
-                f"track {track_identity} clip {display_name!r} "
-                "has a same-file resolved reference target in a different file"
-            )
-        if target_class == "AnimationClip":
-            animation_key = (target_bundle, target_file_index, target_path_id)
-            expected_animation_sources.setdefault(animation_key, set()).add(track_identity)
+        _resolved_reference_target_problems(
+            track_identity,
+            display_name,
+            asset,
+            reference,
+            file_id,
+            reference_path_id,
+            expected_animation_sources,
+            problems,
+        )
     return actual_references
+
+
+def _clip_reference_problems(
+    track_identity: tuple[int, int],
+    clip: Any,
+    expected_animation_sources: dict[tuple[str, int, int], set[tuple[int, int]]],
+    problems: list[str],
+) -> None:
+    if not isinstance(clip, Mapping):
+        problems.append(f"invalid clip record on track {track_identity}: {clip!r}")
+        return
+    display_name = clip.get("display_name", "")
+    asset = clip.get("asset")
+    _clip_asset_identity_problems(track_identity, display_name, asset, problems)
+    asset_data = clip.get("asset_data", {})
+    expected_references = _clip_asset_data_pptrs(track_identity, display_name, asset_data, problems)
+    actual_references = _clip_resolved_references(
+        track_identity,
+        display_name,
+        asset,
+        clip.get("resolved_references", ()),
+        expected_animation_sources,
+        problems,
+    )
+    if actual_references is None:
+        return
+    if actual_references != expected_references:
+        missing = list((expected_references - actual_references).elements())
+        extra = list((actual_references - expected_references).elements())
+        problems.append(
+            f"track {track_identity} clip {display_name!r} resolved_references "
+            f"do not exactly cover asset_data PPtrs (missing={missing}, extra={extra})"
+        )
 
 
 def _timeline_clip_reference_problems(
@@ -944,34 +1014,38 @@ def _timeline_clip_reference_problems(
             problems.append(f"track {track_identity} has invalid clips list")
             continue
         for clip in clips:
-            if not isinstance(clip, Mapping):
-                problems.append(f"invalid clip record on track {track_identity}: {clip!r}")
-                continue
-            display_name = clip.get("display_name", "")
-            asset = clip.get("asset")
-            _clip_asset_identity_problems(track_identity, display_name, asset, problems)
-            asset_data = clip.get("asset_data", {})
-            expected_references = _clip_asset_data_pptrs(
-                track_identity, display_name, asset_data, problems
-            )
-            actual_references = _clip_resolved_references(
-                track_identity,
-                display_name,
-                asset,
-                clip.get("resolved_references", ()),
-                expected_animation_sources,
-                problems,
-            )
-            if actual_references is None:
-                continue
-            if actual_references != expected_references:
-                missing = list((expected_references - actual_references).elements())
-                extra = list((actual_references - expected_references).elements())
-                problems.append(
-                    f"track {track_identity} clip {display_name!r} resolved_references "
-                    f"do not exactly cover asset_data PPtrs (missing={missing}, extra={extra})"
-                )
+            _clip_reference_problems(track_identity, clip, expected_animation_sources, problems)
     return expected_animation_sources
+
+
+def _animation_reference_sources(
+    path_id: int,
+    source_tracks: Any,
+    valid_tracks: set[tuple[int, int]],
+    problems: list[str],
+) -> set[tuple[int, int]]:
+    sources: set[tuple[int, int]] = set()
+    if not isinstance(source_tracks, (list, tuple)) or not source_tracks:
+        problems.append(f"animation reference {path_id} has no complete source tracks")
+        return sources
+    for source in source_tracks:
+        if (
+            not isinstance(source, Mapping)
+            or type(source.get("file_index")) is not int
+            or type(source.get("path_id")) is not int
+        ):
+            problems.append(f"animation reference {path_id} has an incomplete source track")
+            continue
+        source_identity = (source["file_index"], source["path_id"])
+        if source_identity not in valid_tracks:
+            problems.append(
+                f"animation reference {path_id} names a source track that does not exist: "
+                f"{source_identity}"
+            )
+        if source_identity in sources:
+            problems.append(f"animation reference {path_id} repeats source track {source_identity}")
+        sources.add(source_identity)
+    return sources
 
 
 def _timeline_animation_sources(
@@ -1002,30 +1076,9 @@ def _timeline_animation_sources(
             problems.append(f"duplicate animation reference identity: {identity}")
             continue
 
-        source_tracks = reference.get("source_tracks")
-        sources: set[tuple[int, int]] = set()
-        if not isinstance(source_tracks, (list, tuple)) or not source_tracks:
-            problems.append(f"animation reference {path_id} has no complete source tracks")
-        else:
-            for source in source_tracks:
-                if (
-                    not isinstance(source, Mapping)
-                    or type(source.get("file_index")) is not int
-                    or type(source.get("path_id")) is not int
-                ):
-                    problems.append(f"animation reference {path_id} has an incomplete source track")
-                    continue
-                source_identity = (source["file_index"], source["path_id"])
-                if source_identity not in valid_tracks:
-                    problems.append(
-                        f"animation reference {path_id} names a source track that does not exist: "
-                        f"{source_identity}"
-                    )
-                if source_identity in sources:
-                    problems.append(
-                        f"animation reference {path_id} repeats source track {source_identity}"
-                    )
-                sources.add(source_identity)
+        sources = _animation_reference_sources(
+            path_id, reference.get("source_tracks"), valid_tracks, problems
+        )
         path_ids = reference.get("source_track_path_ids")
         expected_path_ids = sorted({source_path_id for _, source_path_id in sources})
         if (

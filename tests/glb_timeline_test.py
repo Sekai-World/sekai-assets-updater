@@ -15,6 +15,8 @@ from updater.extract.glb import (
     find_playable_roots,
 )
 from updater.extract.glb.timeline import (
+    _animation_references,
+    _invalid_raw_pptr_paths,
     _object_class,
     _script_classes,
     load_timeline_document,
@@ -658,3 +660,239 @@ def test_real_timeline_bundle_resolves_when_env_set(tmp_path) -> None:
         assert timeline_reference_problems(document) == []
         persist_timeline_document(tmp_path / "timeline.playable.json", document)
         assert load_timeline_document(tmp_path / "timeline.playable.json") == document
+
+
+def _malformed_reference_document():
+    good_reference = {
+        "resolved": True,
+        "field_path": "m_Clip",
+        "file_id": 0,
+        "path_id": 400,
+        "bundle_name": "b",
+        "target_file_index": 0,
+        "target_path_id": 400,
+        "target_class": "AnimationClip",
+    }
+    asset = {
+        "resolved": True,
+        "file_id": 0,
+        "path_id": 5,
+        "bundle_name": "b",
+        "target_file_index": 0,
+        "target_path_id": 5,
+        "target_class": "C",
+    }
+    return {
+        "diagnostics": [
+            "bad",
+            {"code": "", "message": 1, "severity": "fatal"},
+            {"code": "X", "message": "m", "severity": "error"},
+            {"code": "Y", "message": "ok", "severity": "info"},
+        ],
+        "tracks": [
+            "not-a-track",
+            {"file_index": "x", "path_id": 1},
+            {"file_index": 0, "path_id": 1, "clips": "nope"},
+            {
+                "file_index": 0,
+                "path_id": 2,
+                "clips": [
+                    "bad-clip",
+                    {
+                        "display_name": "A",
+                        "asset": dict(asset),
+                        "asset_data": {
+                            "m_Clip": {"m_FileID": 0, "m_PathID": 400},
+                            "lst": [{"m_FileID": "x", "m_PathID": 1}],
+                        },
+                        "resolved_references": "nope",
+                    },
+                    {
+                        "display_name": "B",
+                        "asset": dict(asset),
+                        "asset_data": {"m_Clip": {"m_FileID": 0, "m_PathID": 400}},
+                        "resolved_references": [
+                            "bad",
+                            {"resolved": False},
+                            {"resolved": True, "field_path": "", "file_id": 0, "path_id": 1},
+                            {
+                                "resolved": True,
+                                "field_path": "m_X",
+                                "file_id": 0,
+                                "path_id": 1,
+                                "bundle_name": "",
+                            },
+                            {**good_reference, "target_path_id": 401, "target_file_index": 3},
+                            good_reference,
+                        ],
+                    },
+                ],
+            },
+        ],
+        "animation_references": [
+            "bad",
+            {"bundle_name": "", "file_index": 0, "path_id": 1},
+            {
+                "bundle_name": "b",
+                "file_index": 0,
+                "path_id": 400,
+                "source_tracks": [
+                    "bad",
+                    {"file_index": 9, "path_id": 9},
+                    {"file_index": 0, "path_id": 2},
+                    {"file_index": 0, "path_id": 2},
+                ],
+                "source_track_path_ids": [2, 9],
+            },
+            {"bundle_name": "b", "file_index": 0, "path_id": 400},
+            {
+                "bundle_name": "b",
+                "file_index": 0,
+                "path_id": 7,
+                "source_tracks": [],
+                "source_track_path_ids": "x",
+            },
+            {
+                "bundle_name": "b",
+                "file_index": 0,
+                "path_id": 8,
+                "source_tracks": [{"file_index": 0, "path_id": 2}],
+                "source_track_path_ids": ["2"],
+            },
+        ],
+    }
+
+
+def test_timeline_reference_problems_report_every_malformed_record_in_order() -> None:
+    problems = timeline_reference_problems(_malformed_reference_document())
+
+    bad_diagnostic = "{'code': '', 'message': 1, 'severity': 'fatal'}"
+    assert problems[:-2] == [
+        "invalid timeline diagnostic: 'bad'",
+        f"timeline diagnostic has invalid code: {bad_diagnostic}",
+        f"timeline diagnostic has invalid message: {bad_diagnostic}",
+        f"timeline diagnostic has invalid severity: {bad_diagnostic}",
+        "timeline error X: m",
+        "invalid timeline track record: 'not-a-track'",
+        "incomplete track identity: {'file_index': 'x', 'path_id': 1}",
+        "track (0, 1) has invalid clips list",
+        "invalid clip record on track (0, 2): 'bad-clip'",
+        "track (0, 2) clip 'A' has an invalid raw PPtr at lst[0]",
+        "track (0, 2) clip has invalid resolved_references",
+        "track (0, 2) clip 'B' has an unresolved reference: 'bad'",
+        "track (0, 2) clip 'B' has an unresolved reference: {'resolved': False}",
+        "track (0, 2) clip 'B' has an incomplete resolved reference identity",
+        "track (0, 2) clip 'B' has an incomplete resolved reference identity",
+        "track (0, 2) clip 'B' has a resolved reference path_id/target_path_id mismatch",
+        "track (0, 2) clip 'B' has a same-file resolved reference target in a different file",
+        "track (0, 2) clip 'B' resolved_references do not exactly cover asset_data PPtrs "
+        "(missing=[], extra=[('m_X', 0, 1), ('m_Clip', 0, 400)])",
+        "invalid animation reference: 'bad'",
+        "incomplete animation reference: {'bundle_name': '', 'file_index': 0, 'path_id': 1}",
+        "animation reference 400 has an incomplete source track",
+        "animation reference 400 names a source track that does not exist: (9, 9)",
+        "animation reference 400 repeats source track (0, 2)",
+        "duplicate animation reference identity: ('b', 0, 400)",
+        "animation reference 7 has no complete source tracks",
+        "animation reference 7 source track path IDs disagree",
+        "animation reference 8 source track path IDs disagree",
+        "resolved AnimationClip ('b', 3, 401) is missing from animation_references",
+        "animation reference ('b', 0, 400) source track identities disagree with clip references",
+    ]
+    # Set-difference order is unspecified, so only the membership is fixed.
+    assert sorted(problems[-2:]) == [
+        "animation reference ('b', 0, 7) is not backed by a resolved clip reference",
+        "animation reference ('b', 0, 8) is not backed by a resolved clip reference",
+    ]
+
+
+def test_timeline_reference_problems_reject_non_list_containers() -> None:
+    document = {"diagnostics": "x", "tracks": [], "animation_references": "y"}
+
+    assert timeline_reference_problems(document) == [
+        "invalid timeline diagnostics list",
+        "invalid animation_references list",
+    ]
+
+
+def test_invalid_raw_pptr_paths_walk_mappings_and_sequences() -> None:
+    value = {
+        "a": [{"m_FileID": 0, "m_PathID": None}, [{"m_FileID": 1.0, "m_PathID": 2}]],
+        "b": {"m_FileID": "x", "m_PathID": 0},
+    }
+
+    assert _invalid_raw_pptr_paths(value) == ["a[0]", "a[1][0]", "b"]
+    assert _invalid_raw_pptr_paths([{"m_FileID": None, "m_PathID": 0}]) == ["[0]"]
+    assert _invalid_raw_pptr_paths({"m_FileID": None, "m_PathID": 0}) == ["$"]
+
+
+def test_animation_references_skip_other_targets_and_merge_sources() -> None:
+    environment = SimpleNamespace(
+        object_by_identity=lambda file_index, path_id: SimpleNamespace(name=f"clip{path_id}")
+    )
+
+    def reference(target_class, bundle_name, path_id):
+        return {
+            "target_class": target_class,
+            "bundle_name": bundle_name,
+            "target_file_index": 0,
+            "target_path_id": path_id,
+        }
+
+    tracks = [
+        {
+            "file_index": 1,
+            "path_id": 30,
+            "clips": [
+                {
+                    "resolved_references": [
+                        reference("Texture2D", "b", 5),
+                        reference("AnimationClip", "b", 400),
+                    ]
+                }
+            ],
+        },
+        {
+            "file_index": 0,
+            "path_id": 20,
+            "clips": [
+                {
+                    "resolved_references": [
+                        reference("AnimationClip", None, 401),
+                        reference("AnimationClip", "b", 400),
+                    ]
+                },
+                {"resolved_references": [reference("AnimationClip", "b", 400)]},
+            ],
+        },
+    ]
+
+    references = _animation_references(environment, tracks)
+
+    assert list(references.items()) == [
+        (
+            ("b", 0, 400),
+            {
+                "bundle_name": "b",
+                "file_index": 0,
+                "path_id": 400,
+                "clip_name": "clip400",
+                "source_track_path_ids": [20, 30],
+                "source_tracks": [
+                    {"file_index": 0, "path_id": 20},
+                    {"file_index": 1, "path_id": 30},
+                ],
+            },
+        ),
+        (
+            ("", 0, 401),
+            {
+                "bundle_name": None,
+                "file_index": 0,
+                "path_id": 401,
+                "clip_name": "clip401",
+                "source_track_path_ids": [20],
+                "source_tracks": [{"file_index": 0, "path_id": 20}],
+            },
+        ),
+    ]
