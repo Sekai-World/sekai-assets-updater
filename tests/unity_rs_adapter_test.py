@@ -708,3 +708,96 @@ def test_load_bundle_requires_explicit_unity_version(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(unity_rs_adapter.unity_rs, "UnityRs", _FakeUnityRs)
     environment = unity_rs_adapter.load_bundle(b"fixture", "2022.3.52f1")
     assert environment.objects == []
+
+
+@pytest.mark.parametrize(
+    ("serialized_externals", "error", "message"),
+    [
+        ([(0, ("CAB-b",))], TypeError, "must be a mapping of file indices to names"),
+        ({"0": "CAB-b"}, TypeError, "file indices must be integers"),
+        ({9: "CAB-b"}, ValueError, "file index 9 is not loaded"),
+        ({0: "CAB-b"}, TypeError, "for file 0 must be a sequence of names"),
+        ({0: b"CAB-b"}, TypeError, "for file 0 must be a sequence of names"),
+        ({0: {"CAB-b"}}, TypeError, "for file 0 must be a sequence of names"),
+        ({0: (" ", None)}, ValueError, "entries must be non-empty names"),
+        ({0: (None, " ")}, TypeError, "entries must be strings"),
+    ],
+)
+def test_serialized_external_metadata_rejection_messages_and_check_order(
+    serialized_externals, error, message
+) -> None:
+    environment = _external_reference_environment()
+
+    with pytest.raises(error, match=message):
+        unity_rs_adapter.build_collection_file_table(
+            environment, serialized_externals=serialized_externals
+        )
+
+
+def test_collection_file_table_attributes_from_serialized_externals() -> None:
+    environment, studio = _native_external_environment({})
+
+    table = unity_rs_adapter.build_collection_file_table(
+        environment, serialized_externals={1: ["CAB-a", "CAB-zz"]}
+    )
+
+    assert studio.page_calls == []
+    assert table.identities == (
+        unity_rs_adapter.CollectionFileIdentity(0, "source", "CAB-a", "2022.3"),
+        unity_rs_adapter.CollectionFileIdentity(1, "target", "CAB-b", "2022.3"),
+    )
+    assert table._by_bundle_name == {"source": frozenset({0}), "target": frozenset({1})}
+    assert table._by_cab == {"CAB-a": frozenset({0}), "CAB-b": frozenset({1})}
+    assert table._externals == {0: (), 1: ((1, "CAB-a"), (2, "CAB-zz"))}
+    assert list(table._externals) == [0, 1]
+    assert table._native_external_indices == frozenset()
+    assert table.resolve_file_id(1, 1).target_file_index == 0
+
+
+def test_collection_file_table_attributes_from_native_externals_without_metadata() -> None:
+    environment, _studio = _native_external_environment(
+        {1: [_native_external_row(1, "CAB-a")]}, include_file_metadata=False
+    )
+
+    table = unity_rs_adapter.build_collection_file_table(environment)
+
+    assert table.identities == (
+        unity_rs_adapter.CollectionFileIdentity(0, "CAB-a", "CAB-a", None),
+        unity_rs_adapter.CollectionFileIdentity(1, "CAB-b", "CAB-b", None),
+    )
+    assert table._externals == {0: (), 1: ((1, "CAB-a"),)}
+    assert table._native_external_indices == frozenset({0, 1})
+    assert isinstance(table._native_external_indices, frozenset)
+
+
+@pytest.mark.parametrize(
+    "bad_page",
+    [
+        lambda offset, limit: "CAB-b",
+        lambda offset, limit: [_native_external_row(i + 1, "x") for i in range(limit + 1)],
+        lambda offset, limit: (
+            [_native_external_row(1, "x")] if offset == 0 else [_native_external_row(2, "y")]
+        ),
+        lambda offset, limit: [_native_external_row(1, "x")] if offset == 0 else None,
+    ],
+    ids=["not-a-list", "over-limit", "trailing-rows", "trailing-not-a-list"],
+)
+def test_native_external_malformed_pages_drop_only_that_file(bad_page) -> None:
+    environment, studio = _native_external_environment({1: [_native_external_row(1, "CAB-a")]})
+    good_page = studio.file_external_page
+    calls = []
+
+    def file_external_page(file_index, *, offset=0, limit=4096):
+        calls.append((file_index, offset, limit))
+        if file_index == 0:
+            return bad_page(offset, limit)
+        return good_page(file_index, offset=offset, limit=limit)
+
+    studio.file_external_page = file_external_page
+
+    table = unity_rs_adapter.build_collection_file_table(environment)
+
+    assert table.externals_of(0) == ()
+    assert table.externals_of(1) == ("CAB-a",)
+    assert table._native_external_indices == frozenset({1})
+    assert [call for call in calls if call[0] == 1] == [(1, 0, 4096), (1, 1, 1)]

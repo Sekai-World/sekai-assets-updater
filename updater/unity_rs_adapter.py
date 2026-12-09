@@ -151,6 +151,105 @@ def _utf8_byte_length_within_limit(value: str, byte_limit: int) -> int | None:
     return byte_count
 
 
+class _NativeExternalTotals:
+    """Collection-wide native external budget usage, charged even by failed files."""
+
+    __slots__ = ("count", "path_bytes")
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.path_bytes = 0
+
+
+def _checked_native_external_page_count(
+    page: Any, page_limit: int, file_count: int, totals: _NativeExternalTotals
+) -> int:
+    if not isinstance(page, (list, tuple)):
+        raise TypeError("native external page must be a list or tuple")
+    if len(page) > page_limit:
+        raise ValueError("native external page exceeds its requested limit")
+    if totals.count + len(page) > _MAX_NATIVE_EXTERNALS_TOTAL:
+        raise _NativeExternalSnapshotDiscarded
+    totals.count += len(page)
+    next_file_count = file_count + len(page)
+    if next_file_count > _MAX_NATIVE_EXTERNALS_PER_FILE:
+        raise ValueError("native external per-file count limit exceeded")
+    return next_file_count
+
+
+def _append_native_external_rows(
+    page: Sequence[Any],
+    offset: int,
+    rows: list[tuple[int, str]],
+    file_path_bytes: int,
+    totals: _NativeExternalTotals,
+) -> int:
+    for page_index, row in enumerate(page):
+        expected_file_id = offset + page_index + 1
+        file_id = getattr(row, "file_id", None)
+        path = getattr(row, "path", None)
+        if type(file_id) is not int or file_id != expected_file_id:
+            raise ValueError("native external IDs are duplicate or incomplete")
+        if not isinstance(path, str):
+            raise TypeError("native external path must be a string")
+
+        file_bytes_remaining = _MAX_NATIVE_EXTERNAL_PATH_BYTES_PER_FILE - file_path_bytes
+        total_bytes_remaining = _MAX_NATIVE_EXTERNAL_PATH_BYTES_TOTAL - totals.path_bytes
+        path_bytes = _utf8_byte_length_within_limit(
+            path, min(file_bytes_remaining, total_bytes_remaining)
+        )
+        if path_bytes is None:
+            raise _NativeExternalSnapshotDiscarded
+        totals.path_bytes += path_bytes
+        file_path_bytes += path_bytes
+
+        rows.append((file_id, path))
+    return file_path_bytes
+
+
+def _check_native_external_table_end(
+    read_page: Callable[..., Any], file_index: int, offset: int, page: Sequence[Any]
+) -> None:
+    if not page:
+        return
+    trailing_page = read_page(
+        file_index,
+        offset=offset,
+        limit=1,
+    )
+    if not isinstance(trailing_page, (list, tuple)) or trailing_page:
+        raise ValueError("native external table ended before its final page")
+
+
+def _read_native_external_table(
+    read_page: Callable[..., Any], file_index: int, totals: _NativeExternalTotals
+) -> tuple[tuple[int, str], ...]:
+    rows: list[tuple[int, str]] = []
+    offset = 0
+    file_count = 0
+    file_path_bytes = 0
+    while True:
+        remaining_file_count = _MAX_NATIVE_EXTERNALS_PER_FILE - file_count
+        remaining_total_count = _MAX_NATIVE_EXTERNALS_TOTAL - totals.count
+        page_limit = min(
+            _NATIVE_EXTERNAL_PAGE_SIZE,
+            max(1, remaining_file_count),
+            max(1, remaining_total_count),
+        )
+        page = read_page(
+            file_index,
+            offset=offset,
+            limit=page_limit,
+        )
+        file_count = _checked_native_external_page_count(page, page_limit, file_count, totals)
+        file_path_bytes = _append_native_external_rows(page, offset, rows, file_path_bytes, totals)
+        offset += len(page)
+        if len(page) < page_limit:
+            _check_native_external_table_end(read_page, file_index, offset, page)
+            break
+    return tuple(rows)
+
+
 class CollectionFileTable:
     """File identities and serialized external slots with explicit resolution rules.
 
@@ -172,29 +271,11 @@ class CollectionFileTable:
         file_meta = self._native_file_metadata(environment)
         known_file_indices = set(file_meta)
         known_file_indices.update(obj.file_index for obj in environment.objects)
-        external_snapshot: dict[int, tuple[tuple[int, str], ...]] = {}
         native_external_indices: set[int] = set()
         if serialized_externals is not None:
-            if not isinstance(serialized_externals, Mapping):
-                raise TypeError("serialized_externals must be a mapping of file indices to names")
-            for file_index, entries in serialized_externals.items():
-                if type(file_index) is not int:
-                    raise TypeError("serialized external file indices must be integers")
-                if file_index not in known_file_indices:
-                    raise ValueError(f"serialized external file index {file_index} is not loaded")
-                if isinstance(entries, (str, bytes, bytearray)) or not isinstance(
-                    entries, Sequence
-                ):
-                    raise TypeError(
-                        f"serialized externals for file {file_index} must be a sequence of names"
-                    )
-                names = tuple(entries)
-                for name in names:
-                    if not isinstance(name, str):
-                        raise TypeError("serialized external entries must be strings")
-                    if not name.strip():
-                        raise ValueError("serialized external entries must be non-empty names")
-                external_snapshot[file_index] = tuple(enumerate(names, start=1))
+            external_snapshot = self._validated_serialized_externals(
+                serialized_externals, known_file_indices
+            )
         else:
             external_snapshot = self._native_serialized_externals(environment, known_file_indices)
             native_external_indices.update(external_snapshot)
@@ -206,22 +287,10 @@ class CollectionFileTable:
         for obj in environment.objects:
             if obj.file_index in externals:
                 continue
-            source = getattr(obj._info, "source_path", "") or ""
-            cab = source.split("::", 1)[1] if "::" in source else source
-            meta = file_meta.get(obj.file_index)
-            bundle_name = (
-                str(getattr(meta, "path", "")).split("::", 1)[0] if meta is not None else cab
-            )
-            version = getattr(meta, "unity_version", None) if meta is not None else None
-            identity = CollectionFileIdentity(
-                file_index=obj.file_index,
-                bundle_name=bundle_name,
-                cab_name=cab,
-                unity_version=str(version) if version else None,
-            )
+            identity = self._file_identity(obj, file_meta)
             identities.append(identity)
-            by_bundle_name.setdefault(bundle_name, set()).add(identity.file_index)
-            by_cab.setdefault(cab, set()).add(identity.file_index)
+            by_bundle_name.setdefault(identity.bundle_name, set()).add(identity.file_index)
+            by_cab.setdefault(identity.cab_name, set()).add(identity.file_index)
             externals[obj.file_index] = external_snapshot.get(obj.file_index, ())
         for file_index, rows in external_snapshot.items():
             externals.setdefault(file_index, rows)
@@ -234,6 +303,50 @@ class CollectionFileTable:
         self._by_cab = {name: frozenset(indices) for name, indices in by_cab.items()}
         self._externals = externals
         self._native_external_indices = frozenset(native_external_indices)
+
+    @staticmethod
+    def _validated_serialized_externals(
+        serialized_externals: Mapping[int, Sequence[str]], known_file_indices: set[int]
+    ) -> dict[int, tuple[tuple[int, str], ...]]:
+        if not isinstance(serialized_externals, Mapping):
+            raise TypeError("serialized_externals must be a mapping of file indices to names")
+        external_snapshot: dict[int, tuple[tuple[int, str], ...]] = {}
+        for file_index, entries in serialized_externals.items():
+            if type(file_index) is not int:
+                raise TypeError("serialized external file indices must be integers")
+            if file_index not in known_file_indices:
+                raise ValueError(f"serialized external file index {file_index} is not loaded")
+            names = CollectionFileTable._validated_external_names(file_index, entries)
+            external_snapshot[file_index] = tuple(enumerate(names, start=1))
+        return external_snapshot
+
+    @staticmethod
+    def _validated_external_names(file_index: int, entries: Any) -> tuple[str, ...]:
+        if isinstance(entries, (str, bytes, bytearray)) or not isinstance(entries, Sequence):
+            raise TypeError(
+                f"serialized externals for file {file_index} must be a sequence of names"
+            )
+        names = tuple(entries)
+        for name in names:
+            if not isinstance(name, str):
+                raise TypeError("serialized external entries must be strings")
+            if not name.strip():
+                raise ValueError("serialized external entries must be non-empty names")
+        return names
+
+    @staticmethod
+    def _file_identity(obj: UnityRsObject, file_meta: dict[int, Any]) -> CollectionFileIdentity:
+        source = getattr(obj._info, "source_path", "") or ""
+        cab = source.split("::", 1)[1] if "::" in source else source
+        meta = file_meta.get(obj.file_index)
+        bundle_name = str(getattr(meta, "path", "")).split("::", 1)[0] if meta is not None else cab
+        version = getattr(meta, "unity_version", None) if meta is not None else None
+        return CollectionFileIdentity(
+            file_index=obj.file_index,
+            bundle_name=bundle_name,
+            cab_name=cab,
+            unity_version=str(version) if version else None,
+        )
 
     @staticmethod
     def _native_file_metadata(environment: UnityRsEnvironment) -> dict[int, Any]:
@@ -270,77 +383,10 @@ class CollectionFileTable:
             return {}
 
         externals: dict[int, tuple[tuple[int, str], ...]] = {}
-        total_count = 0
-        total_path_bytes = 0
+        totals = _NativeExternalTotals()
         for file_index in sorted(file_indices):
             try:
-                rows: list[tuple[int, str]] = []
-                offset = 0
-                file_count = 0
-                file_path_bytes = 0
-                while True:
-                    remaining_file_count = _MAX_NATIVE_EXTERNALS_PER_FILE - file_count
-                    remaining_total_count = _MAX_NATIVE_EXTERNALS_TOTAL - total_count
-                    page_limit = min(
-                        _NATIVE_EXTERNAL_PAGE_SIZE,
-                        max(1, remaining_file_count),
-                        max(1, remaining_total_count),
-                    )
-                    page = read_page(
-                        file_index,
-                        offset=offset,
-                        limit=page_limit,
-                    )
-                    if not isinstance(page, (list, tuple)):
-                        raise TypeError("native external page must be a list or tuple")
-                    if len(page) > page_limit:
-                        raise ValueError("native external page exceeds its requested limit")
-                    if total_count + len(page) > _MAX_NATIVE_EXTERNALS_TOTAL:
-                        raise _NativeExternalSnapshotDiscarded
-                    total_count += len(page)
-                    next_file_count = file_count + len(page)
-                    if next_file_count > _MAX_NATIVE_EXTERNALS_PER_FILE:
-                        raise ValueError("native external per-file count limit exceeded")
-                    file_count = next_file_count
-
-                    for page_index, row in enumerate(page):
-                        expected_file_id = offset + page_index + 1
-                        file_id = getattr(row, "file_id", None)
-                        path = getattr(row, "path", None)
-                        if type(file_id) is not int or file_id != expected_file_id:
-                            raise ValueError("native external IDs are duplicate or incomplete")
-                        if not isinstance(path, str):
-                            raise TypeError("native external path must be a string")
-
-                        file_bytes_remaining = (
-                            _MAX_NATIVE_EXTERNAL_PATH_BYTES_PER_FILE - file_path_bytes
-                        )
-                        total_bytes_remaining = (
-                            _MAX_NATIVE_EXTERNAL_PATH_BYTES_TOTAL - total_path_bytes
-                        )
-                        path_bytes = _utf8_byte_length_within_limit(
-                            path, min(file_bytes_remaining, total_bytes_remaining)
-                        )
-                        if path_bytes is None:
-                            raise _NativeExternalSnapshotDiscarded
-                        total_path_bytes += path_bytes
-                        file_path_bytes += path_bytes
-
-                        rows.append((file_id, path))
-
-                    offset += len(page)
-                    if len(page) < page_limit:
-                        if not page:
-                            break
-                        trailing_page = read_page(
-                            file_index,
-                            offset=offset,
-                            limit=1,
-                        )
-                        if not isinstance(trailing_page, (list, tuple)) or trailing_page:
-                            raise ValueError("native external table ended before its final page")
-                        break
-                externals[file_index] = tuple(rows)
+                externals[file_index] = _read_native_external_table(read_page, file_index, totals)
             except _NativeExternalSnapshotDiscarded:
                 return {}
             except Exception:  # NOSONAR - partial tables must never be resolved
