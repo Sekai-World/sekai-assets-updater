@@ -135,13 +135,15 @@ def test_whitespace_transaction_id_fails_before_staging_and_valid_publish_still_
     store = _store(tmp_path)
     stage = tmp_path / "not-created-yet"
     calls: list[tuple[str, str, bytes]] = []
-    with pytest.raises(Model3DPublicationError, match="transaction_id must be a non-empty string"):
+    bundles = [_bundle()]
+
+    def attempt() -> None:
         if entry_point == "publish":
             publish_model3d_transaction(
                 store,
                 stage,
                 " \t ",
-                [_bundle()],
+                bundles,
                 generated_at="2026-11-15T00:00:00Z",
                 target_digests=(_TARGET_A,),
                 upload=lambda *args: calls.append(args),
@@ -156,6 +158,9 @@ def test_whitespace_transaction_id_fails_before_staging_and_valid_publish_still_
                 upload=lambda *args: calls.append(args),
                 authorized=True,
             )
+
+    with pytest.raises(Model3DPublicationError, match="transaction_id must be a non-empty string"):
+        attempt()
 
     assert not stage.exists()
     assert calls == []
@@ -710,12 +715,13 @@ def test_staging_root_must_be_precreated_private_and_parent_fsynced(
     store = _store(tmp_path / "state-parent")
     absent_root = tmp_path / "not-created"
     calls: list[tuple[str, str, bytes]] = []
+    bundles = [_bundle()]
     with pytest.raises(Model3DPublicationError, match="required local path is missing"):
         publish_model3d_transaction(
             store,
             absent_root,
             _TX,
-            [_bundle()],
+            bundles,
             generated_at="2026-11-15T00:00:00Z",
             target_digests=(_TARGET_A,),
             upload=lambda *args: calls.append(args),
@@ -775,12 +781,13 @@ def test_missing_corrupt_or_untrusted_bootstrap_never_uploads(tmp_path: Path) ->
     assert calls == []
 
     untrusted = _store(tmp_path / "untrusted")
+    bundles = [_bundle()]
     with pytest.raises(Model3DPublicationError, match="authorized=True"):
         publish_model3d_transaction(
             untrusted,
             tmp_path / "untrusted-stage",
             _TX,
-            [_bundle()],
+            bundles,
             generated_at="2026-11-15T00:00:00Z",
             target_digests=(_TARGET_A,),
             upload=lambda *args: calls.append(args),
@@ -796,23 +803,18 @@ def test_bundle_path_escape_case_collision_and_incomplete_manifest_files_are_rej
     calls: list[tuple[str, str, bytes]] = []
     stage = tmp_path / "stage"
 
+    escaping = _bundle("../escape")
     with pytest.raises(Model3DPublicationError):
-        _publish(
-            store, stage, callback=lambda *args: calls.append(args), bundle=_bundle("../escape")
-        )
+        _publish(store, stage, callback=lambda *args: calls.append(args), bundle=escaping)
     assert not (stage / "active").exists()
 
+    incomplete = BundlePublication(
+        bundle_path="new/model",
+        manifest=_bundle().manifest,
+        files={"fbx/model.fbx": b"model-bytes"},
+    )
     with pytest.raises(Model3DPublicationError, match="exactly match"):
-        _publish(
-            store,
-            stage,
-            callback=lambda *args: calls.append(args),
-            bundle=BundlePublication(
-                bundle_path="new/model",
-                manifest=_bundle().manifest,
-                files={"fbx/model.fbx": b"model-bytes"},
-            ),
-        )
+        _publish(store, stage, callback=lambda *args: calls.append(args), bundle=incomplete)
     assert not (stage / "active").exists()
     assert calls == []
 
@@ -824,12 +826,13 @@ def test_manifest_presence_controls_model_entry_and_manifest_files_stay_consiste
     stage = tmp_path / "stage"
     calls: list[tuple[str, str, bytes]] = []
 
+    without_model = _bundle(include_model=False)
     with pytest.raises(Model3DPublicationError, match="agree with manifest presence"):
         _publish(
             store,
             stage,
             callback=lambda *args: calls.append(args),
-            bundle=_bundle(include_model=False),
+            bundle=without_model,
         )
     assert calls == []
 
@@ -974,12 +977,13 @@ def test_historical_clip_cannot_claim_reserved_index_key_or_be_overwritten(
     attempted: list[tuple[str, str, bytes]] = []
     before_inventory = store.load()["inventory"]
 
+    bundles = [_bundle("unrelated/model")]
     with pytest.raises(Model3DPublicationError, match="reserved index key"):
         publish_model3d_transaction(
             store,
             stage,
             "reserved-index-collision",
-            [_bundle("unrelated/model")],
+            bundles,
             generated_at="2026-11-15T00:00:00Z",
             target_digests=(_TARGET_A,),
             upload=lambda target, key, payload: (
@@ -1006,12 +1010,13 @@ def test_legacy_history_without_artifacts_fails_closed_on_index_namespace(
     remote = {MODEL_BUNDLE_INDEX_PATH: b"legacy remote object"}
     calls: list[tuple[str, str, bytes]] = []
 
+    bundles = [_bundle("unrelated/model")]
     with pytest.raises(Model3DPublicationError, match="may contain the reserved model3d index"):
         publish_model3d_transaction(
             store,
             stage,
             "incomplete-history-index-namespace",
-            [_bundle("unrelated/model")],
+            bundles,
             generated_at="2026-11-15T00:00:00Z",
             target_digests=(_TARGET_A,),
             upload=lambda target, key, payload: (
@@ -1062,12 +1067,13 @@ def test_missing_or_conflicting_animation_clip_paths_are_rejected(tmp_path: Path
         )
     assert calls == []
 
+    colliding = [_bundle("New/model"), _bundle("new/model")]
     with pytest.raises(Model3DPublicationError, match="case-colliding"):
         publish_model3d_transaction(
             store,
             stage,
             "case-collision",
-            [_bundle("New/model"), _bundle("new/model")],
+            colliding,
             generated_at="2026-11-15T00:00:00Z",
             target_digests=(_TARGET_A,),
             upload=lambda *args: calls.append(args),

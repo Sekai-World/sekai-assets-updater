@@ -28,7 +28,7 @@ from updater.model3d_manifest import (
     validate_manifest_path,
 )
 from updater.model3d_publication import BundlePublication
-from updater.security import SecurityError, validate_contained_file
+from updater.security import validate_contained_file
 
 PathInput: TypeAlias = str | os.PathLike[str]
 
@@ -98,7 +98,7 @@ def _prepare_root(value: PathInput) -> Path:
         # The probe is expected not to exist. The helper still validates root
         # and its ancestors before attempting to open it.
         pass
-    except (SecurityError, ValueError, NotADirectoryError) as exc:
+    except (ValueError, NotADirectoryError) as exc:
         raise Model3DProducerError(f"unsafe extracted_root: {exc}") from exc
     return root
 
@@ -130,7 +130,7 @@ def _normalize_final_upload_paths(root: Path, paths: Iterable[PathInput]) -> dic
             _fail(f"final_upload_paths contains duplicate path {relative!r}")
         try:
             checked = validate_contained_file(root, relative)
-        except (OSError, SecurityError, ValueError) as exc:
+        except (OSError, ValueError) as exc:
             raise Model3DProducerError(
                 f"final upload path {relative!r} is not a regular contained file: {exc}"
             ) from exc
@@ -162,7 +162,7 @@ def _fact_relative_path(
         checked = validate_contained_file(root, root_relative)
         if checked != final_paths[root_relative]:
             _fail(f"{field} resolves differently from its final upload entry")
-    except (OSError, SecurityError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         raise Model3DProducerError(f"cannot validate {field} {root_relative!r}: {exc}") from exc
     return root_relative, bundle_relative
 
@@ -170,7 +170,7 @@ def _fact_relative_path(
 def _read_fact_bytes(root: Path, root_relative: str) -> bytes:
     try:
         payload = validate_contained_file(root, root_relative).read_bytes()
-    except (OSError, SecurityError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         raise Model3DProducerError(
             f"cannot read extracted artifact {root_relative!r}: {exc}"
         ) from exc

@@ -67,6 +67,8 @@ STAGING_DIRECTORY_NAME = "active"
 PREPARING_DIRECTORY_NAME = "preparing"
 GC_DIRECTORY_NAME = "gc"
 STAGING_OWNER_FILENAME = ".owner"
+_INTENT_FILENAME = "intent.json"
+_INTENT_TEMPORARY_FILENAME = "intent.tmp"
 STAGING_OWNER_BYTES = b"sekai-model3d-publication-stage-v1\n"
 STAGING_SCHEMA_VERSION = 3
 MAX_ARTIFACTS = 10_000
@@ -167,7 +169,7 @@ def _canonical_json(value: object, field: str) -> bytes:
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
-    except (TypeError, ValueError, UnicodeError) as exc:
+    except (TypeError, ValueError) as exc:
         raise Model3DPublicationError(f"{field} is not serializable JSON: {exc}") from exc
 
 
@@ -770,9 +772,9 @@ def _create_stage(
     intent_bytes = _canonical_json(intent, "transaction intent")
     if len(intent_bytes) > MAX_INTENT_BYTES:
         _fail("transaction intent exceeds the staging metadata limit")
-    intent_temporary = preparing / "intent.tmp"
+    intent_temporary = preparing / _INTENT_TEMPORARY_FILENAME
     _durable_create_file(intent_temporary, intent_bytes)
-    os.replace(intent_temporary, preparing / "intent.json")
+    os.replace(intent_temporary, preparing / _INTENT_FILENAME)
     _fsync_directory(preparing)
     os.replace(preparing, active)
     _fsync_directory(root)
@@ -789,7 +791,6 @@ def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]
 
 
 def _private_regular_file(
-    path: Path,
     root: Path,
     relative: str,
     *,
@@ -804,7 +805,7 @@ def _private_regular_file(
             _fail(f"staged file exceeds its size limit: {relative}")
         with contained.open("rb") as stream:
             return stream.read(max_bytes + 1)
-    except (OSError, SecurityError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         if isinstance(exc, Model3DPublicationError):
             raise
         raise Model3DPublicationError(
@@ -827,9 +828,9 @@ def _inspect_managed_stage_directory(
         raise Model3DPublicationError(
             f"cannot inspect managed staging directory {path}: {exc}"
         ) from exc
-    allowed = {STAGING_OWNER_FILENAME, "payloads", "intent.json"}
+    allowed = {STAGING_OWNER_FILENAME, "payloads", _INTENT_FILENAME}
     if not garbage_collection:
-        allowed.add("intent.tmp")
+        allowed.add(_INTENT_TEMPORARY_FILENAME)
     if names - allowed:
         _fail(f"managed staging directory has unowned entries: {sorted(names - allowed)!r}")
     if not names:
@@ -838,7 +839,6 @@ def _inspect_managed_stage_directory(
     owner_valid = False
     if STAGING_OWNER_FILENAME in names:
         owner = _private_regular_file(
-            path / STAGING_OWNER_FILENAME,
             path,
             STAGING_OWNER_FILENAME,
             max_bytes=len(STAGING_OWNER_BYTES),
@@ -864,7 +864,7 @@ def _inspect_managed_stage_directory(
                 f"cannot inspect managed payload directory {payload_directory}: {exc}"
             ) from exc
         for name in payload_names:
-            match = re.fullmatch(r"([0-9]{6})\.bin", name)
+            match = re.fullmatch(r"(\d{6})\.bin", name, re.ASCII)
             if match is None or int(match.group(1)) >= MAX_ARTIFACTS:
                 _fail(f"managed payload directory has an unowned entry: {name!r}")
             file_path = payload_directory / name
@@ -878,7 +878,11 @@ def _inspect_managed_stage_directory(
             ):
                 _fail(f"managed staged payload is unsafe: {file_path}")
 
-    intent_names = ("intent.json",) if garbage_collection else ("intent.json", "intent.tmp")
+    intent_names = (
+        (_INTENT_FILENAME,)
+        if garbage_collection
+        else (_INTENT_FILENAME, _INTENT_TEMPORARY_FILENAME)
+    )
     for name in intent_names:
         if name not in names:
             continue
@@ -906,17 +910,15 @@ def _validate_gc_payload_inventory(
         # removed the payload directory and intent, in that order.
         return set()
     if names not in (
-        {STAGING_OWNER_FILENAME, "intent.json"},
-        {STAGING_OWNER_FILENAME, "payloads", "intent.json"},
+        {STAGING_OWNER_FILENAME, _INTENT_FILENAME},
+        {STAGING_OWNER_FILENAME, "payloads", _INTENT_FILENAME},
     ):
         _fail("garbage-collection stage has an impossible partial-cleanup shape")
 
-    raw = _private_regular_file(
-        path / "intent.json", path, "intent.json", max_bytes=MAX_INTENT_BYTES
-    )
+    raw = _private_regular_file(path, _INTENT_FILENAME, max_bytes=MAX_INTENT_BYTES)
     try:
         intent = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
-    except (UnicodeError, ValueError, TypeError) as exc:
+    except (ValueError, TypeError) as exc:
         raise Model3DPublicationError(f"garbage-collection intent is corrupt: {exc}") from exc
     if not isinstance(intent, dict) or set(intent) != {
         "schema_version",
@@ -980,7 +982,6 @@ def _validate_gc_payload_inventory(
     for name in sorted(payload_names):
         item = expected_by_name[name]
         payload = _private_regular_file(
-            payload_directory / name,
             path,
             f"payloads/{name}",
             max_bytes=MAX_ARTIFACT_BYTES,
@@ -1033,7 +1034,7 @@ def _remove_managed_stage_directory(
         payload_directory.rmdir()
         _fsync_directory(path)
 
-    for name in ("intent.tmp", "intent.json"):
+    for name in (_INTENT_TEMPORARY_FILENAME, _INTENT_FILENAME):
         if name in names:
             (path / name).unlink()
             _fsync_directory(path)
@@ -1051,7 +1052,7 @@ def _discard_incomplete_preparing(root: Path) -> None:
     if not os.path.lexists(preparing):
         return
     names, _owner_valid = _inspect_managed_stage_directory(preparing, allow_partial_owner=True)
-    if "intent.json" in names:
+    if _INTENT_FILENAME in names:
         _fail("a complete preparation must be recovered, not discarded")
     _remove_managed_stage_directory(preparing, root, allow_partial_owner=True)
 
@@ -1223,7 +1224,7 @@ def _validate_candidate_payload_relationships(
                     manifest_payload.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys
                 )
                 validated = validate_model_bundle_manifest(manifest)
-            except (UnicodeError, ValueError, TypeError, Model3DManifestError) as exc:
+            except (ValueError, TypeError) as exc:
                 raise Model3DPublicationError(
                     f"staged manifest for {bundle_path!r} is invalid: {exc}"
                 ) from exc
@@ -1273,10 +1274,9 @@ def _load_stage(
         raise Model3DPublicationError(
             f"cannot inspect transaction staging directory: {exc}"
         ) from exc
-    if active_names != {STAGING_OWNER_FILENAME, "intent.json", "payloads"}:
+    if active_names != {STAGING_OWNER_FILENAME, _INTENT_FILENAME, "payloads"}:
         _fail("transaction staging directory has missing or unexpected entries")
     owner_payload = _private_regular_file(
-        stage_directory / STAGING_OWNER_FILENAME,
         stage_directory,
         STAGING_OWNER_FILENAME,
         max_bytes=len(STAGING_OWNER_BYTES),
@@ -1287,16 +1287,15 @@ def _load_stage(
     _check_private_directory(payload_directory)
 
     raw = _private_regular_file(
-        stage_directory / "intent.json",
         stage_directory,
-        "intent.json",
+        _INTENT_FILENAME,
         max_bytes=MAX_INTENT_BYTES,
     )
     if len(raw) > MAX_INTENT_BYTES:
         _fail("transaction intent exceeds the staging metadata limit")
     try:
         intent = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
-    except (UnicodeError, ValueError, TypeError) as exc:
+    except (ValueError, TypeError) as exc:
         raise Model3DPublicationError(f"transaction intent is corrupt: {exc}") from exc
     if not isinstance(intent, dict) or set(intent) != {
         "schema_version",
@@ -1338,7 +1337,7 @@ def _load_stage(
             _fail("orphan stage candidate must be an object")
         transaction = {
             "candidate": intent["candidate"],
-            "target_progress": {digest: "pending" for digest in targets},
+            "target_progress": dict.fromkeys(targets, "pending"),
             "status": "pending",
         }
     elif transaction["candidate"] != intent["candidate"]:
@@ -1368,14 +1367,12 @@ def _load_stage(
     for item in expected:
         relative = item["staged_path"]
         try:
-            path = resolve_secure_path(stage_directory, relative)
+            resolve_secure_path(stage_directory, relative)
         except (OSError, SecurityError) as exc:
             raise Model3DPublicationError(
                 f"cannot safely resolve staged artifact {relative!r}: {exc}"
             ) from exc
-        payload = _private_regular_file(
-            path, stage_directory, relative, max_bytes=MAX_ARTIFACT_BYTES
-        )
+        payload = _private_regular_file(stage_directory, relative, max_bytes=MAX_ARTIFACT_BYTES)
         if len(payload) > MAX_ARTIFACT_BYTES or len(payload) != item["size"]:
             _fail(f"staged artifact size mismatch for {item['key']!r}")
         if _sha256(payload) != item["sha256"]:
@@ -1463,7 +1460,7 @@ def _upload_and_commit(
         except BaseException as exc:
             try:
                 store.update_target_progress(transaction_id, target, "failed")
-            except BaseException as state_exc:
+            except BaseException as state_exc:  # NOSONAR - original is re-raised below
                 try:
                     exc.add_note(f"could not persist failed target progress: {state_exc}")
                 except AttributeError:  # pragma: no cover - Python implementations without add_note
@@ -1651,7 +1648,7 @@ def resume_model3d_transaction(
             names, _owner_valid = _inspect_managed_stage_directory(
                 preparing, allow_partial_owner=True
             )
-            if "intent.json" not in names:
+            if _INTENT_FILENAME not in names:
                 _remove_managed_stage_directory(preparing, root, allow_partial_owner=True)
                 if transaction is not None and transaction["status"] == "completed":
                     return PublicationResult(transaction_id, targets, "completed")
