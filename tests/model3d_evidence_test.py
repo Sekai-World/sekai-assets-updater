@@ -757,3 +757,31 @@ def test_superseding_a_row_frees_its_old_identity() -> None:
     _record(collector, path_id=8, payload=b"second")
     # (1, 7) belonged to the superseded row, so another path may now take it.
     _record(collector, path="models/char/hero/model3d-clips/other.anim", path_id=7)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        pytest.param({"inputs": ["not/recorded.json"]}, "already recorded", id="unrecorded-input"),
+        pytest.param({"inputs": [CLIP_KEY, CLIP_KEY]}, "distinct", id="repeated-input"),
+        pytest.param({"source_path": CLIP_PATH}, "no object source", id="object-source"),
+        pytest.param(
+            {"digest_origin": DIGEST_ORIGIN_POST_WRITE_READ}, "no object source", id="digest-origin"
+        ),
+    ],
+)
+def test_the_collector_refuses_a_malformed_derived_output(
+    kwargs: dict[str, Any], message: str
+) -> None:
+    collector = _collector()
+    _record(collector)
+    _bind_clip(collector)
+
+    with pytest.raises(Model3DEvidenceError, match=message):
+        collector.record_output(
+            key="model3d/manifest.json",
+            role=ROLE_MANIFEST,
+            payload=b"{}",
+            binding=BINDING_DERIVED,
+            **kwargs,
+        )

@@ -5,7 +5,7 @@ import logging
 from dataclasses import replace
 from functools import partial
 from pathlib import Path as StdPath
-from typing import Dict, List
+from typing import Dict, List, cast
 
 from anyio import Path
 
@@ -198,8 +198,7 @@ def _finalize_model3d_evidence(facts: Model3DExtractionFacts) -> Model3DExtracti
             transform_id=observed.transform_id,
             transform_version=observed.transform_version,
         )
-    finalized: Model3DExtractionFacts = replace(facts, capture=None, evidence=collector)
-    return finalized
+    return cast("Model3DExtractionFacts", replace(facts, capture=None, evidence=collector))
 
 
 async def extract_asset_bundle(

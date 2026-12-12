@@ -645,6 +645,13 @@ class ExtractionCapture:
     objects: Mapping[str, ObjectCapture]
 
 
+def _check_bytes_only_inputs(
+    source_path: str | None, input_keys: list[str], digest_origin: str | None
+) -> None:
+    if source_path is not None or input_keys or digest_origin != DIGEST_ORIGIN_POST_WRITE_READ:
+        _fail("bytes_only needs a post_write_read digest origin and no sources or inputs")
+
+
 class EvidenceCollector:
     """Accumulate evidence for one bundle extraction attempt.
 
@@ -737,6 +744,16 @@ class EvidenceCollector:
         if (row["payload"]["sha256"], row["payload"]["size"]) != fingerprint:
             _fail(f"output {key!r} bytes differ from the recorded object payload")
 
+    def _check_derived_output(
+        self, source_path: str | None, input_keys: list[str], digest_origin: str | None
+    ) -> None:
+        if source_path is not None or digest_origin is not None:
+            _fail("derived outputs have no object source and no digest origin")
+        if len(set(input_keys)) != len(input_keys) or not all(
+            item in self._outputs for item in input_keys
+        ):
+            _fail("derived inputs must name distinct, already recorded output keys")
+
     def _check_output_binding(
         self,
         key: str,
@@ -751,19 +768,9 @@ class EvidenceCollector:
                 _fail("payload_identical needs one source path and no inputs or digest origin")
             self._check_payload_identical(key, source_path, fingerprint)
         elif binding == BINDING_BYTES_ONLY:
-            if (
-                source_path is not None
-                or input_keys
-                or digest_origin != DIGEST_ORIGIN_POST_WRITE_READ
-            ):
-                _fail("bytes_only needs a post_write_read digest origin and no sources or inputs")
+            _check_bytes_only_inputs(source_path, input_keys, digest_origin)
         elif binding == BINDING_DERIVED:
-            if source_path is not None or digest_origin is not None:
-                _fail("derived outputs have no object source and no digest origin")
-            if len(set(input_keys)) != len(input_keys) or not all(
-                item in self._outputs for item in input_keys
-            ):
-                _fail("derived inputs must name distinct, already recorded output keys")
+            self._check_derived_output(source_path, input_keys, digest_origin)
         else:
             _fail(f"binding must be one of {sorted(_BINDINGS)}")
 
