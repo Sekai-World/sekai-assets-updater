@@ -1370,7 +1370,7 @@ async def _run_thread_to_completion(
     while not worker.done():
         try:
             await asyncio.shield(worker)
-        except asyncio.CancelledError as exc:
+        except asyncio.CancelledError as exc:  # NOSONAR - deferred, re-raised below
             if cancellation is None:
                 cancellation = exc
     try:
@@ -1392,7 +1392,7 @@ async def _run_serialized_thread(
 ) -> _ThreadResult:
     """Serialize local operations without blocking an event loop on a thread lock."""
 
-    while not _PUBLICATION_THREAD_LOCK.acquire(blocking=False):
+    while not _PUBLICATION_THREAD_LOCK.acquire(blocking=False):  # NOSONAR - not awaitable
         await asyncio.sleep(0.01)
     try:
         return await _run_thread_to_completion(function, *args, **kwargs)
