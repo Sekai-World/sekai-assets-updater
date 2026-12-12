@@ -238,6 +238,12 @@ def _environment(include_shader_pack: bool = True):
     )
 
 
+def _table(environment):
+    return unity_rs_adapter.build_collection_file_table(
+        environment, serialized_externals={0: (SHADER_BUNDLE,)}
+    )
+
+
 def _extraction(environment):
     from updater.extract.glb.collection import (
         GlbCollectionExtraction,
@@ -245,7 +251,7 @@ def _extraction(environment):
         validate_collection_reachability,
     )
 
-    table = unity_rs_adapter.build_collection_file_table(environment)
+    table = _table(environment)
     plan = _plan()
     payloads = [(STAGE_BUNDLE, b"stage"), (SHADER_BUNDLE, b"shader")]
     report = validate_collection_reachability(environment, table, plan.roots)
@@ -310,6 +316,181 @@ def test_validate_glb_bytes_rejects_corruption(corruption: str) -> None:
 def test_json_and_bin_chunk_magicians_are_declared() -> None:
     assert JSON_CHUNK_MAGIC == 0x4E4F534A
     assert BIN_CHUNK_MAGIC == 0x004E4942
+
+
+_TRI_POSITIONS = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        (
+            {"normals": [(0.0, 0.0, 1.0)] * 2},
+            "mesh POSITION, NORMAL, and TEXCOORD_0 counts must match",
+        ),
+        ({"indices": None}, "add_mesh requires indices/material_index or primitives"),
+        ({"material_index": None}, "add_mesh requires indices/material_index or primitives"),
+        (
+            {"primitives": [{"indices": [0, 1, 2], "material_index": 0}]},
+            "add_mesh cannot combine primitives with indices/material_index",
+        ),
+        (
+            {"indices": None, "material_index": None, "primitives": []},
+            "mesh must contain at least one primitive",
+        ),
+        (
+            {"indices": None, "material_index": None, "primitives": [{"material_index": 0}]},
+            "primitive indices must be a list",
+        ),
+        (
+            {"indices": (0, 1, 2), "material_index": 0},
+            "primitive indices must be a list",
+        ),
+        ({"material_index": -1}, "primitive material_index must be a non-negative integer"),
+        ({"material_index": 0.0}, "primitive material_index must be a non-negative integer"),
+        ({"indices": [0, 1, 3]}, "primitive index is outside the mesh vertex range"),
+        ({"indices": [0, 1, -1]}, "primitive index is outside the mesh vertex range"),
+        ({"indices": [0, 1, 2.0]}, "primitive index is outside the mesh vertex range"),
+        (
+            {
+                "indices": None,
+                "material_index": None,
+                "primitives": [
+                    {"indices": [0, 1, 2], "material_index": 0},
+                    {"indices": [0, 1, 9], "material_index": -1},
+                ],
+            },
+            "primitive material_index must be a non-negative integer",
+        ),
+    ],
+)
+def test_add_mesh_rejects_invalid_inputs_before_writing(kwargs, message) -> None:
+    scene = GlbScene()
+    arguments = {
+        "name": "tri",
+        "positions": _TRI_POSITIONS,
+        "normals": [(0.0, 0.0, 1.0)] * 3,
+        "texcoords": [(0.0, 0.0)] * 3,
+        "indices": [0, 1, 2],
+        "material_index": 0,
+    }
+    arguments.update(kwargs)
+
+    with pytest.raises(ValueError) as excinfo:
+        scene.add_mesh(**arguments)
+
+    assert str(excinfo.value) == message
+    assert scene._meshes == [] and scene._accessors == [] and scene._bin == bytearray()
+
+
+def test_add_mesh_writes_each_primitive_with_shared_attributes() -> None:
+    scene = GlbScene()
+
+    mesh_index = scene.add_mesh(
+        name="two",
+        positions=_TRI_POSITIONS,
+        normals=[(0.0, 0.0, 1.0)] * 3,
+        texcoords=[(0.0, 0.0)] * 3,
+        primitives=[
+            {"indices": [0, 1, 2], "material_index": 1},
+            {"indices": [2, 1, 0], "material_index": 0},
+        ],
+    )
+
+    assert mesh_index == 0
+    assert scene._meshes == [
+        {
+            "name": "two",
+            "primitives": [
+                {
+                    "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
+                    "indices": 3,
+                    "material": 1,
+                    "mode": 4,
+                },
+                {
+                    "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
+                    "indices": 4,
+                    "material": 0,
+                    "mode": 4,
+                },
+            ],
+        }
+    ]
+
+
+def _native_triangle_mesh(*sub_meshes) -> SimpleNamespace:
+    return SimpleNamespace(
+        vertex_count=3,
+        positions=SimpleNamespace(
+            dimension=3, data=struct.pack("<9f", *(v for row in _TRI_POSITIONS for v in row))
+        ),
+        normals=None,
+        uvs=[],
+        sub_meshes=list(sub_meshes),
+    )
+
+
+@pytest.mark.parametrize(
+    ("sub_meshes", "message"),
+    [
+        ((), "native mesh has no submeshes"),
+        (
+            (SimpleNamespace(index_count=4, indices=b"\x00" * 16),),
+            "native mesh submesh 0 index_count must be a non-negative triangle-list length",
+        ),
+        (
+            (SimpleNamespace(index_count=-3, indices=b""),),
+            "native mesh submesh 0 index_count must be a non-negative triangle-list length",
+        ),
+        (
+            (SimpleNamespace(index_count=3.0, indices=b"\x00" * 12),),
+            "native mesh submesh 0 index_count must be a non-negative triangle-list length",
+        ),
+        (
+            (
+                SimpleNamespace(index_count=3, indices=struct.pack("<3I", 0, 1, 2)),
+                SimpleNamespace(index_count=3, indices=[0, 1, 2]),
+            ),
+            "native mesh submesh 1 indices must be bytes",
+        ),
+        (
+            (SimpleNamespace(index_count=3, indices=b"\x00" * 8),),
+            "native mesh submesh 0 index byte length 8 does not match index_count 3",
+        ),
+        (
+            (SimpleNamespace(index_count=3, indices=struct.pack("<3I", 0, 1, 3)),),
+            "native mesh submesh 0 index exceeds vertex_count",
+        ),
+    ],
+)
+def test_parse_native_mesh_rejects_invalid_submeshes(sub_meshes, message) -> None:
+    from updater.extract.glb.export import _parse_native_mesh
+
+    with pytest.raises(ValueError) as excinfo:
+        _parse_native_mesh(_native_triangle_mesh(*sub_meshes))
+
+    assert str(excinfo.value) == message
+
+
+def test_parse_native_mesh_reverses_winding_per_submesh() -> None:
+    from updater.extract.glb.export import _parse_native_mesh
+
+    geometry = _parse_native_mesh(
+        _native_triangle_mesh(
+            SimpleNamespace(index_count=0, indices=b""),
+            SimpleNamespace(index_count=6, indices=bytearray(struct.pack("<6I", 0, 1, 2, 2, 1, 0))),
+            SimpleNamespace(index_count=3, indices=memoryview(struct.pack("<3I", 1, 2, 0))),
+        )
+    )
+
+    assert geometry["primitives"] == [
+        {"indices": []},
+        {"indices": [0, 2, 1, 2, 0, 1]},
+        {"indices": [1, 0, 2]},
+    ]
+    assert geometry["source_vertex_indices"] == [0, 1, 2]
+    assert geometry["source_vertex_count"] == 3
 
 
 def test_parse_obj_mesh_mirrors_dedups_and_reverses_winding() -> None:
@@ -415,6 +596,7 @@ def test_export_root_glb_sync_publishes_all_artifacts(
         "load_collection",
         lambda _payloads, _version: _environment(include_shader_pack=True),
     )
+    monkeypatch.setattr(glb_collection, "build_collection_file_table", _table)
     glb_path = tmp_path / "out" / "stage.glb"
     export_manifest_path = tmp_path / "out" / "stage.export.json"
     package_manifest_path = tmp_path / "out" / "stage.package.json"
@@ -449,6 +631,7 @@ def test_export_root_glb_sync_refuses_before_writing(
         "load_collection",
         lambda _payloads, _version: _environment(include_shader_pack=False),
     )
+    monkeypatch.setattr(glb_collection, "build_collection_file_table", _table)
     glb_path = tmp_path / "out" / "stage.glb"
 
     with pytest.raises(PackageNotPublishable):
@@ -477,6 +660,7 @@ def test_export_root_glb_sync_writes_optional_fbx_diagnostic(
         "load_collection",
         lambda _payloads, _version: _environment(include_shader_pack=True),
     )
+    monkeypatch.setattr(glb_collection, "build_collection_file_table", _table)
     fbx_path = tmp_path / "out" / "stage.fbx"
 
     export_root_glb_sync(
@@ -557,21 +741,10 @@ def test_real_stage_export_is_root_scoped_and_deterministic() -> None:
     manifest = build_package_manifest(plan, inputs, "2022.3.21f1", report, environment, table)
     extraction = GlbCollectionExtraction(manifest=manifest, report=report)
 
-    # With only part of the closure cached, the required shader/light
-    # externals stay unresolved: the publish gate must refuse.
-    if not extraction.report.publishable:
-        with pytest.raises(ValueError, match="required L2"):
-            export_root_glb(environment, table, extraction, (root.file_index, root.path_id))
-        export_kwargs = {"allow_incomplete": True}
-    else:
-        export_kwargs = {}
+    assert extraction.report.publishable, extraction.report.findings
 
-    first = export_root_glb(
-        environment, table, extraction, (root.file_index, root.path_id), **export_kwargs
-    )
-    second = export_root_glb(
-        environment, table, extraction, (root.file_index, root.path_id), **export_kwargs
-    )
+    first = export_root_glb(environment, table, extraction, (root.file_index, root.path_id))
+    second = export_root_glb(environment, table, extraction, (root.file_index, root.path_id))
 
     assert first.glb_bytes == second.glb_bytes
     document = validate_glb_bytes(first.glb_bytes)
