@@ -1,6 +1,8 @@
 # Model3D opt-in Python evidence path (Issue #100, step 4) — design
 
-Status: **proposal for review, nothing implemented.** Written against `origin/main`
+Status: **proposal for review, nothing implemented.** D1 (A1), D3 (strict
+failure) and D5 (byte-level FBX evidence) were decided in review; §8 lists what
+is still open. Written against `origin/main`
 at `920034e` (updater, `unity-rs==0.7.1`) and unity-rs `main`. Line numbers are
 from that updater commit.
 
@@ -352,11 +354,13 @@ Each must fail when the corresponding guard is removed:
 
 ## 8. Open questions
 
-1. D1: bytes-in (A1) first, as recommended, or the Rust-side read (A2) at once?
-2. D3: strict failure for the opt-in is recommended. Is raising out of
-   `_extract_bundle_files_sync` acceptable for an opt-in lane, or should a failed
-   bundle degrade to "no model3d lane for this bundle" instead?
-3. D5: confirm that FBX/texture artifacts get byte-level evidence only.
+1. **Decided:** D1 uses A1 (Python passes `bytes` plus the expected digest); the
+   Rust-side read (A2) stays a later optimisation.
+2. **Decided:** D3 is strict failure. The opt-in lane raises out of
+   `_extract_bundle_files_sync`; a failed bundle does not degrade to "no model3d
+   lane" and there is no fallback to the path loader.
+3. **Decided:** D5 gives FBX and texture artifacts byte-level evidence only
+   (`bytes_only`, no object rows).
 4. Should slice 1 include a `default_budget()` accessor, or are the effective
    limits read back from the loaded snapshot enough?
 5. Memory: the pool runs several extract workers; A1 holds the bundle at least
