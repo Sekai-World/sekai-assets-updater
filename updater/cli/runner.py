@@ -19,6 +19,7 @@ from updater.cli.pending import (
     _pending_items_outside_mode,
 )
 from updater.model import ConfigLike
+from updater.model3d_pipeline import recover_model3d_publication
 from updater.modes import (
     get_required_bundle_prefixes,
     mode_uses_bundle_pipeline,
@@ -183,6 +184,10 @@ async def _run_main(
     lock = StateLock(paths.lock)
     lock.acquire()
     try:
+        # Model3d stages are self-contained local durable transactions. Recover
+        # them under the ordinary whole-run lock before any metadata/network work
+        # so a zero-download invocation can still finish a prior publication.
+        await recover_model3d_publication(active_cfg)
         if mode == "assets":
             active_cfg, _ = await prepare_regional_music_config_for_run(active_cfg)
         replay_started = time.perf_counter()

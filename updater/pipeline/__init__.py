@@ -29,6 +29,17 @@ import aiohttp
 from anyio import Path
 
 from updater.extract.bundle import extract_asset_bundle
+from updater.model3d_manifest import MODEL_BUNDLE_INDEX_PATH
+from updater.model3d_pipeline import (
+    Model3DPipelineError,
+    model3d_publication_enabled,
+    publish_model3d_candidate,
+    require_proven_animation_coverage,
+    run_model3d_worker,
+    upload_model3d_artifact,
+)
+from updater.model3d_producer import produce_bundle_publication_candidate
+from updater.model3d_publication import BundlePublication
 from updater.net.disk_space import DownloadDiskSpaceGate
 from updater.net.download import download_deobfuscate_bundle
 from updater.net.http import build_cdn_headers, get_download_http_session_options
@@ -95,6 +106,8 @@ class PipelineArtifact:
     # Run-local bundle counter used only for INFO progress reporting.
     progress_token: int | None = None
     progress_tracker: Any = None
+    # Produced only when the explicitly gated model3d pipeline is enabled.
+    model3d_candidate: BundlePublication | None = None
 
 
 @dataclass(frozen=True)
@@ -730,19 +743,57 @@ async def extract_single_bundle(artifact: PipelineArtifact, config) -> PipelineA
         else Path(prepare_secure_directory(configured_bundle_cache_root).as_posix())
     )
     artifact.extracted_save_path = _prepare_extraction_destination(artifact, config)
-    extracted_outputs = await extract_asset_bundle(
-        artifact.bundle_save_path,
-        artifact.bundle,
-        artifact.extracted_save_path,
-        unity_version=config.UNITY_VERSION,
-        config=config,
-        bundle_cache_root=bundle_cache_root,
-        cost_class=artifact.cost_class,
+    exported_paths: List[Path]
+    facts = None
+    collect_model3d_facts = (
+        model3d_publication_enabled(config)
+        and getattr(config, "UPDATER_MODE", "assets") == "assets"
     )
+    if collect_model3d_facts:
+        extracted_outputs = await extract_asset_bundle(
+            artifact.bundle_save_path,
+            artifact.bundle,
+            artifact.extracted_save_path,
+            unity_version=config.UNITY_VERSION,
+            config=config,
+            bundle_cache_root=bundle_cache_root,
+            cost_class=artifact.cost_class,
+            collect_model3d_facts=True,
+        )
+        if not isinstance(extracted_outputs, tuple) or len(extracted_outputs) != 2:
+            raise Model3DPipelineError("fact-collecting extraction returned no model3d facts")
+        exported_paths, facts = extracted_outputs
+    else:
+        extracted_outputs = await extract_asset_bundle(
+            artifact.bundle_save_path,
+            artifact.bundle,
+            artifact.extracted_save_path,
+            unity_version=config.UNITY_VERSION,
+            config=config,
+            bundle_cache_root=bundle_cache_root,
+            cost_class=artifact.cost_class,
+        )
+        if not isinstance(extracted_outputs, list):
+            raise Model3DPipelineError("legacy extraction unexpectedly returned model3d facts")
+        exported_paths = extracted_outputs
     artifact.exported_list = _validate_artifact_outputs(
         artifact.extracted_save_path,
-        extracted_outputs,
+        exported_paths,
     )
+    if facts is not None:
+        bundle_name = artifact.bundle.get("bundleName")
+        region = getattr(config.REGION, "value", config.REGION)
+        if not isinstance(bundle_name, str) or not isinstance(region, str):
+            raise Model3DPipelineError("model3d extraction requires string bundle and region names")
+        produced = await run_model3d_worker(
+            produce_bundle_publication_candidate,
+            extracted_root=artifact.extracted_save_path.as_posix(),
+            bundle_name=bundle_name,
+            region=region,
+            facts=facts,
+            final_upload_paths=artifact.exported_list,
+        )
+        artifact.model3d_candidate = require_proven_animation_coverage(produced)
     return artifact
 
 
@@ -1249,14 +1300,45 @@ async def _adaptive_extract_stage(
 
 
 async def _upload_artifact_to_storages(artifact: PipelineArtifact, config, label: str) -> None:
+    publication_enabled = model3d_publication_enabled(config)
+    if publication_enabled and (
+        config.ASSET_REMOTE_STORAGE or artifact.model3d_candidate is not None
+    ):
+        if artifact.extracted_save_path is None:
+            raise ValueError(f"Extracted path is not set for {label}")
+        exported_list = _filter_model3d_publication_files(artifact, artifact.exported_list or [])
+        await upload_model3d_artifact(
+            config,
+            artifact.extracted_save_path.as_posix(),
+            exported_list,
+            artifact.model3d_candidate,
+        )
+        return
+
+    if config.ASSET_REMOTE_STORAGE:
+        if artifact.extracted_save_path is None:
+            raise ValueError(f"Extracted path is not set for {label}")
+        await _upload_exported_files(artifact, artifact.exported_list or [], config, label)
+
+    if artifact.model3d_candidate is not None:
+        await publish_model3d_candidate(config, artifact.model3d_candidate)
+
+
+async def _upload_exported_files(
+    artifact: PipelineArtifact, exported_list: List[Path], config, label: str
+) -> None:
     if not config.ASSET_REMOTE_STORAGE:
         return
     if artifact.extracted_save_path is None:
         raise ValueError(f"Extracted path is not set for {label}")
-    exported_list = artifact.exported_list or []
     for storage in config.ASSET_REMOTE_STORAGE:
         if storage["type"] != "normal":
             continue
+        if storage.get("backend") == "model3d-rclone":
+            raise Model3DPipelineError(
+                "model3d-rclone targets require ENABLE_MODEL3D_PUBLICATION=True so every write "
+                "uses the attested pinned execution binding"
+            )
         if storage.get("backend") == "opendal":
             await upload_to_storage_opendal(
                 exported_list,
@@ -1274,6 +1356,33 @@ async def _upload_artifact_to_storages(artifact: PipelineArtifact, config, label
                 max_concurrent_uploads=config.MAX_CONCURRENCY_UPLOADS,
                 config=config,
             )
+
+
+def _filter_model3d_publication_files(
+    artifact: PipelineArtifact, exported_list: List[Path]
+) -> List[Path]:
+    """Keep candidate data inside its durable transaction, not the legacy upload."""
+
+    if artifact.model3d_candidate is None:
+        return exported_list
+    if artifact.extracted_save_path is None:
+        raise ValueError("extracted path is not set for a model3d candidate")
+
+    candidate = artifact.model3d_candidate
+    root = StdPath(artifact.extracted_save_path.as_posix()).absolute()
+    reserved = {f"{candidate.bundle_path}/{relative_path}" for relative_path in candidate.files}
+    if candidate.manifest is not None:
+        reserved.add(f"{candidate.bundle_path}/fbx/manifest.json")
+    retained: List[Path] = []
+    for file_path in exported_list:
+        relative_path = StdPath(file_path.as_posix()).absolute().relative_to(root).as_posix()
+        if relative_path == MODEL_BUNDLE_INDEX_PATH:
+            raise Model3DPipelineError(
+                "extracted output collides with the reserved model3d index key"
+            )
+        if relative_path not in reserved:
+            retained.append(file_path)
+    return retained
 
 
 async def _upload_one_artifact(
