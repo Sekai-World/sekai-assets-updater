@@ -21,6 +21,15 @@ from updater.extract.sync_worker import (
     Model3DExtractionFacts,
 )
 from updater.extract.unity_objects import AnimationClipCoverage, UnityObjectFact
+from updater.model3d_evidence import (
+    BINDING_BYTES_ONLY,
+    BINDING_PAYLOAD_IDENTICAL,
+    DIGEST_ORIGIN_POST_WRITE_READ,
+    ROLE_DATA,
+    EvidenceCollector,
+    Model3DEvidenceError,
+    read_pinned_file,
+)
 from updater.model3d_manifest import (
     MANIFEST_REGIONS,
     Model3DManifestError,
@@ -179,6 +188,65 @@ def _read_fact_bytes(root: Path, root_relative: str) -> bytes:
     return payload
 
 
+def _read_evidenced_bytes(
+    root: Path,
+    root_relative: str,
+    evidence: EvidenceCollector | None,
+    *,
+    object_backed: bool,
+) -> bytes:
+    """Read one fact's file; with evidence, through one pinned open and a digest check.
+
+    An object-backed file must equal the payload digest recorded when it was written. Any other
+    file (the FBX and its textures) has no earlier digest and is recorded as read here.
+    """
+
+    if evidence is None:
+        return _read_fact_bytes(root, root_relative)
+    expected_sha256: str | None = None
+    expected_size: int | None = None
+    if object_backed:
+        expected = evidence.object_payload(root_relative)
+        if expected is None:
+            raise Model3DEvidenceError(f"no object evidence was recorded for {root_relative!r}")
+        expected_sha256, expected_size = expected.sha256, expected.size
+    return read_pinned_file(
+        root, root_relative, expected_sha256=expected_sha256, expected_size=expected_size
+    ).data
+
+
+def _record_evidence_outputs(
+    evidence: EvidenceCollector,
+    bundle_path: str,
+    files: dict[str, bytes],
+    object_backed: set[str],
+) -> None:
+    """Record every file the candidate carries, as the exact bytes that were read and checked.
+
+    A publication key is ``<bundle>/<relative path>``, which is also the extraction-root path of
+    the file, so an object-backed output names its own path as its source row.
+    """
+
+    for relative_path in sorted(files):
+        key = f"{bundle_path}/{relative_path}"
+        if relative_path in object_backed:
+            evidence.record_output(
+                key=key,
+                role=ROLE_DATA,
+                payload=files[relative_path],
+                binding=BINDING_PAYLOAD_IDENTICAL,
+                source_path=key,
+            )
+        else:
+            evidence.record_output(
+                key=key,
+                role=ROLE_DATA,
+                payload=files[relative_path],
+                binding=BINDING_BYTES_ONLY,
+                digest_origin=DIGEST_ORIGIN_POST_WRITE_READ,
+            )
+
+
 def _checked_identity(value: object, bundle_name: str, field: str) -> tuple[str, int, int]:
     if (
         not isinstance(value, tuple)
@@ -296,6 +364,9 @@ def produce_bundle_publication_candidate(
 
     root = _prepare_root(extracted_root)
     final_paths = _normalize_final_upload_paths(root, final_upload_paths)
+    evidence = facts.evidence
+    if evidence is None and facts.capture is not None:
+        raise Model3DEvidenceError("evidence capture was not finalized into a collector")
 
     coverage = facts.animation_clip_coverage
     if not isinstance(coverage, AnimationClipCoverage):
@@ -336,7 +407,7 @@ def produce_bundle_publication_candidate(
         if root_relative in selected_root_paths:
             _fail(f"duplicate or conflicting model3d fact path {root_relative!r}")
         selected_root_paths.add(root_relative)
-        payload = _read_fact_bytes(root, root_relative)
+        payload = _read_evidenced_bytes(root, root_relative, evidence, object_backed=True)
 
         if record.unity_type == "AnimationClip":
             name = _checked_clip_name(record.animation_clip_name, field)
@@ -376,7 +447,9 @@ def produce_bundle_publication_candidate(
             if model_root_path in selected_root_paths:
                 _fail("FBX model path conflicts with a Unity object fact")
             selected_root_paths.add(model_root_path)
-            model_payload = _read_fact_bytes(root, model_root_path)
+            model_payload = _read_evidenced_bytes(
+                root, model_root_path, evidence, object_backed=False
+            )
 
             seen_texture_paths: set[str] = set()
             for index, texture_path in enumerate(export.texture_paths):
@@ -396,7 +469,9 @@ def produce_bundle_publication_candidate(
                 relative = PurePosixPath(texture_relative)
                 if relative.parent != PurePosixPath("fbx") or relative.suffix.lower() != ".png":
                     continue
-                texture_files[texture_relative] = _read_fact_bytes(root, texture_root_path)
+                texture_files[texture_relative] = _read_evidenced_bytes(
+                    root, texture_root_path, evidence, object_backed=False
+                )
         elif export.status in {"skipped", "disabled", "not_attempted"}:
             if export.model_path is not None or export.texture_paths:
                 _fail(f"{export.status} FBX export cannot report written paths")
@@ -419,7 +494,7 @@ def produce_bundle_publication_candidate(
             if root_relative in selected_root_paths:
                 _fail(f"duplicate or conflicting model3d fact path {root_relative!r}")
             selected_root_paths.add(root_relative)
-            payload = _read_fact_bytes(root, root_relative)
+            payload = _read_evidenced_bytes(root, root_relative, evidence, object_backed=True)
             category = _MODEL_OBJECT_TYPES[record.unity_type]
             model_records[category].append((bundle_relative, payload))
 
@@ -459,6 +534,12 @@ def produce_bundle_publication_candidate(
             )
         except Model3DManifestError as exc:
             raise Model3DProducerError(f"cannot build model bundle manifest: {exc}") from exc
+
+    if evidence is not None:
+        object_backed = {path for path, _name, _payload in clip_records}
+        for values in model_records.values():
+            object_backed.update(path for path, _payload in values)
+        _record_evidence_outputs(evidence, bundle_path, files, object_backed)
 
     candidate = BundlePublication(
         bundle_path=bundle_path,

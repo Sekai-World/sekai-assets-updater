@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 from updater.extract.acb_cache import (
     extract_acb_from_cached_bundles as _extract_acb_from_cached_bundles_sync,
 )
+from updater.extract.model3d_snapshot import BundleSnapshot, acquire_bundle_snapshot
 from updater.extract.paths import (
     discard_exported_file as _discard_exported_file_sync,
 )
@@ -52,6 +53,7 @@ from updater.media.video import (
     DEFAULT_USM_IN_MEMORY_MAX_BYTES,
     demux_usm_sources_in_memory,
 )
+from updater.model3d_evidence import EvidenceCollector, ExtractionCapture, Model3DEvidenceError
 from updater.security import (
     SecurityError,
     atomic_write_bytes,
@@ -89,6 +91,10 @@ class Model3DExtractionFacts:
     object_records: tuple[UnityObjectFact, ...]
     animation_clip_coverage: AnimationClipCoverage
     fbx_exports: tuple[FbxExportFact, ...]
+    # Opt-in evidence. The worker returns ``capture``; once the final files are known it is
+    # replaced by a ``collector`` holding one row per surviving evidence-eligible object.
+    capture: ExtractionCapture | None = None
+    evidence: EvidenceCollector | None = None
 
     @property
     def textures(self) -> tuple[str, ...]:
@@ -604,6 +610,7 @@ def _extract_bundle_files_sync(
     png_compression: str | int | None = None,
     usm_in_memory_limit: int | None = None,
     collect_model3d_facts: Literal[True],
+    collect_model3d_evidence: bool = False,
 ) -> _Model3DBundleWorkerResult: ...
 
 
@@ -621,6 +628,7 @@ def _extract_bundle_files_sync(
     png_compression: str | int | None = None,
     usm_in_memory_limit: int | None = None,
     collect_model3d_facts: Literal[False] = False,
+    collect_model3d_evidence: Literal[False] = False,
 ) -> _LegacyBundleWorkerResult: ...
 
 
@@ -638,6 +646,7 @@ def _extract_bundle_files_sync(
     png_compression: str | int | None = None,
     usm_in_memory_limit: int | None = None,
     collect_model3d_facts: bool,
+    collect_model3d_evidence: bool = False,
 ) -> _LegacyBundleWorkerResult | _Model3DBundleWorkerResult: ...
 
 
@@ -654,7 +663,16 @@ def _extract_bundle_files_sync(
     png_compression: str | int | None = None,
     usm_in_memory_limit: int | None = None,
     collect_model3d_facts: bool = False,
+    collect_model3d_evidence: bool = False,
 ) -> _LegacyBundleWorkerResult | _Model3DBundleWorkerResult:
+    """Extract one bundle in a worker.
+
+    ``collect_model3d_evidence`` is the opt-in evidence path: it is honoured only together with
+    ``collect_model3d_facts``, parses an owned digest-bound snapshot instead of re-opening the
+    path, and raises ``Model3DEvidenceError`` on any refusal. It never falls back to the path
+    loader. With it off, behaviour is exactly the legacy one.
+    """
+
     from updater.media.images import DEFAULT_PNG_COMPRESSION, DEFAULT_WEBP_METHOD
 
     in_memory_limit: int = (
@@ -662,13 +680,22 @@ def _extract_bundle_files_sync(
     )
     bundle_path = StdPath(bundle_save_path)
     output_root = StdPath(extracted_save_path)
-    unity_file = _load_unity_bundle(bundle_path, unity_version)
+    snapshot: BundleSnapshot | None = None
+    if collect_model3d_evidence:
+        if not collect_model3d_facts:
+            raise Model3DEvidenceError("model3d evidence requires model3d fact collection")
+        snapshot = acquire_bundle_snapshot(bundle_path, unity_version)
+        unity_file = snapshot.environment
+    else:
+        unity_file = _load_unity_bundle(bundle_path, unity_version)
 
     logger.debug("Loaded bundle %s from %s", bundle.get("bundleName"), bundle_save_path)
 
     raw_bundle_name = bundle.get("bundleName", "")
     bundle_name = raw_bundle_name if isinstance(raw_bundle_name, str) else ""
     object_facts = UnityObjectExtractionFacts() if collect_model3d_facts else None
+    if object_facts is not None and snapshot is not None:
+        object_facts.captures = {}
     extract_kwargs = {
         "live2d_bundle": live2d_bundle,
         "webp_method": DEFAULT_WEBP_METHOD if webp_method is None else webp_method,
@@ -792,6 +819,7 @@ def _extract_bundle_files_sync(
         object_records=tuple(object_facts.records),
         animation_clip_coverage=coverage,
         fbx_exports=tuple(fbx_facts),
+        capture=snapshot.capture(object_facts.captures or {}) if snapshot is not None else None,
     )
     return (*result, facts)
 

@@ -10,6 +10,7 @@ from typing import Dict, List
 from anyio import Path
 
 from updater.extract.sync_worker import Model3DExtractionFacts, _extract_bundle_files_sync
+from updater.extract.unity_objects import EVIDENCE_FACT_TYPES
 from updater.media.audio import process_extracted_audio_file
 from updater.media.images import (
     get_texture_output_formats,
@@ -17,6 +18,7 @@ from updater.media.images import (
     get_texture_webp_method,
 )
 from updater.media.video import get_usm_in_memory_limit, process_video_jobs
+from updater.model3d_evidence import EvidenceCollector, Model3DEvidenceError
 from updater.modes import is_live2d_bundle
 from updater.runtime import runtime as _bundle_runtime
 from updater.security import validate_contained_file
@@ -163,6 +165,42 @@ async def _cleanup_extracted_files(
             exported_files.remove(file)
 
 
+def _finalize_model3d_evidence(facts: Model3DExtractionFacts) -> Model3DExtractionFacts:
+    """Turn the worker's capture into a collector with one row per surviving evidence object.
+
+    Rows follow the already-filtered facts, so a file that was overwritten, cleaned up or
+    filtered away never leaves a row describing bytes that are no longer there. Every surviving
+    evidence-eligible fact must have a matching capture, or the evidence is refused.
+    """
+
+    capture = facts.capture
+    if capture is None:
+        return facts
+    collector = EvidenceCollector(capture.snapshot, capture.entries)
+    for fact in facts.object_records:
+        if fact.unity_type not in EVIDENCE_FACT_TYPES:
+            continue
+        observed = capture.objects.get(fact.path)
+        if (
+            observed is None
+            or observed.unity_type != fact.unity_type
+            or (observed.file_index, observed.path_id) != tuple(fact.identity[1:])
+        ):
+            raise Model3DEvidenceError(f"no matching object capture for the fact at {fact.path!r}")
+        collector.record_object(
+            path=fact.path,
+            file_index=observed.file_index,
+            path_id=observed.path_id,
+            class_id=observed.class_id,
+            unity_type=observed.unity_type,
+            native_json=observed.native_json,
+            payload=observed.payload,
+            transform_id=observed.transform_id,
+            transform_version=observed.transform_version,
+        )
+    return replace(facts, capture=None, evidence=collector)
+
+
 async def extract_asset_bundle(
     bundle_save_path: Path,
     bundle: Dict[str, str],
@@ -173,6 +211,7 @@ async def extract_asset_bundle(
     cost_class: str | None = None,
     *,
     collect_model3d_facts: bool = False,
+    collect_model3d_evidence: bool = False,
 ) -> List[Path] | tuple[List[Path], Model3DExtractionFacts]:
     """Extract the asset bundle to the specified directory.
 
@@ -184,7 +223,13 @@ async def extract_asset_bundle(
     enabled it returns ``(file_list, facts)``; fact paths are validated relative
     to ``extracted_save_path`` at the worker boundary and filtered against files
     that survive post-processing cleanup.
+
+    ``collect_model3d_evidence`` additionally parses an owned, digest-bound snapshot of the
+    bundle and returns the facts with an evidence collector; it requires
+    ``collect_model3d_facts`` and raises ``Model3DEvidenceError`` instead of degrading.
     """
+    if collect_model3d_evidence and not collect_model3d_facts:
+        raise Model3DEvidenceError("model3d evidence requires model3d fact collection")
     live2d_bundle = is_live2d_bundle(bundle)
     if getattr(config, "UPDATER_MODE", "assets") in {"live2d", "live2d-associated"} and bundle.get(
         "bundleName", ""
@@ -217,6 +262,7 @@ async def extract_asset_bundle(
                 png_compression=png_compression,
                 usm_in_memory_limit=usm_in_memory_limit,
                 collect_model3d_facts=True,
+                collect_model3d_evidence=collect_model3d_evidence,
             ),
         )
         exported_paths, audio_jobs, video_jobs, extraction_facts = worker_result
@@ -260,5 +306,6 @@ async def extract_asset_bundle(
             exported_files,
             StdPath(extracted_save_path.as_posix()),
         )
+        extraction_facts = _finalize_model3d_evidence(extraction_facts)
         return exported_files, extraction_facts
     return exported_files

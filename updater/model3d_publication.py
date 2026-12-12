@@ -42,6 +42,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, NoReturn, TypeAlias
 
+from updater.model3d_evidence import (
+    BINDING_DERIVED,
+    ROLE_INDEX,
+    ROLE_MANIFEST,
+    EvidenceCollector,
+    Model3DEvidenceError,
+    VerifyingUpload,
+)
 from updater.model3d_manifest import (
     MODEL_BUNDLE_INDEX_PATH,
     MODEL_BUNDLE_MODEL_PATH,
@@ -124,6 +132,8 @@ class _Artifact:
     payload: bytes
     size: int
     sha256: str
+    # Keys of the artifacts a derived artifact was built from; evidence only, never staged.
+    inputs: tuple[str, ...] = ()
 
     def intent_record(self, staged_path: str) -> dict[str, object]:
         return {
@@ -401,8 +411,14 @@ def _normalize_bundle(
             plain_manifest = _plain_json(manifest, f"manifest[{bundle_path!r}]")
             manifest_payload = _canonical_json(plain_manifest, f"manifest[{bundle_path!r}]")
             manifest_key = model_bundle_manifest_path(bundle_path)
+            manifest_inputs = tuple(
+                model_bundle_file_path(bundle_path, relative_path)
+                for relative_path in sorted(referenced)
+            )
             artifacts.append(
-                _make_artifact("manifest", manifest_key, bundle_path, manifest_payload)
+                _make_artifact(
+                    "manifest", manifest_key, bundle_path, manifest_payload, manifest_inputs
+                )
             )
         inventory_fields: dict[str, object] = {
             "models": model_entry,
@@ -413,13 +429,19 @@ def _normalize_bundle(
         raise Model3DPublicationError(f"invalid bundle publication: {exc}") from exc
 
 
-def _make_artifact(role: str, key: str, bundle_path: str | None, payload: bytes) -> _Artifact:
+def _make_artifact(
+    role: str,
+    key: str,
+    bundle_path: str | None,
+    payload: bytes,
+    inputs: tuple[str, ...] = (),
+) -> _Artifact:
     # The storage boundary accepts only exact relative POSIX keys.
     _validate_remote_key(key)
     size = len(payload)
     if size > MAX_ARTIFACT_BYTES:
         _fail(f"artifact {key!r} exceeds the per-file staging limit")
-    return _Artifact(role, key, bundle_path, payload, size, _sha256(payload))
+    return _Artifact(role, key, bundle_path, payload, size, _sha256(payload), inputs)
 
 
 def _validate_remote_key(key: str) -> None:
@@ -1485,6 +1507,35 @@ def _upload_and_commit(
     return PublicationResult(transaction_id, targets, "completed")
 
 
+def _bind_evidence_outputs(evidence: EvidenceCollector, artifacts: Sequence[_Artifact]) -> None:
+    """Check the staged artifacts against the evidence and record the derived ones.
+
+    Data artifacts must already have been recorded, with exactly these bytes, by whoever read
+    them; manifests and the index are built here, so their rows are recorded from the very
+    ``_Artifact`` objects that will be staged. Any difference raises before anything is staged.
+    """
+
+    data = [artifact for artifact in artifacts if artifact.role == "data"]
+    if evidence.output_keys() != {artifact.key for artifact in data}:
+        raise Model3DEvidenceError("evidence outputs do not match the data artifacts to stage")
+    for artifact in data:
+        evidence.check_output_bytes(artifact.key, artifact.payload)
+    for artifact in artifacts:
+        if artifact.role == "manifest":
+            role = ROLE_MANIFEST
+        elif artifact.role == "index":
+            role = ROLE_INDEX
+        else:
+            continue
+        evidence.record_output(
+            key=artifact.key,
+            role=role,
+            payload=artifact.payload,
+            binding=BINDING_DERIVED,
+            inputs=artifact.inputs,
+        )
+
+
 def publish_model3d_transaction(
     store: Model3DStateStore,
     staging_root: PathInput,
@@ -1495,6 +1546,7 @@ def publish_model3d_transaction(
     target_digests: Sequence[str],
     upload: UploadCallable,
     authorized: bool,
+    evidence: EvidenceCollector | None = None,
 ) -> PublicationResult:
     """Persist then publish one complete model3d transaction.
 
@@ -1506,6 +1558,10 @@ def publish_model3d_transaction(
     before ``begin_transaction`` is recoverable after target and history checks.
     ``staging_root`` must already exist with owner-only permissions; the caller
     is responsible for making its parent entry durable.
+
+    With ``evidence`` the staged artifacts must match what the collector recorded, the derived
+    ones are recorded from the staged objects, and every upload is checked against it and
+    receipted. The collector describes one attempt and cannot be reused.
     """
 
     _ensure_authorized(authorized)
@@ -1568,6 +1624,9 @@ def publish_model3d_transaction(
         total = sum(item.size for item in artifacts)
         if total > MAX_TRANSACTION_BYTES:
             _fail("transaction exceeds the total staging size limit")
+        if evidence is not None:
+            _bind_evidence_outputs(evidence, artifacts)
+            upload = VerifyingUpload(evidence, upload)
 
         root = _prepare_staging_root(staging_root)
         _collect_stale_gc(root, store)

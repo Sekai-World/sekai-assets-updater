@@ -20,6 +20,7 @@ from updater.media.images import (
     render_image_asset,
     save_image_formats,
 )
+from updater.model3d_evidence import Digest, ObjectCapture
 from updater.security import (
     atomic_write_bytes,
     resolve_secure_path,
@@ -31,6 +32,11 @@ logger = logging.getLogger("live2d")
 _MAX_MODEL3D_CLIP_JSON_BYTES = 512 * 1024 * 1024
 _MAX_MODEL3D_CLIP_TRANSACTION_BYTES = 2 * 1024 * 1024 * 1024
 _UNSET_TYPETREE = object()
+
+# Fact types whose output is a JSON TypeTree written by this module; only these get object
+# evidence. Images and everything else are outside the evidence path.
+EVIDENCE_FACT_TYPES = frozenset({"AnimationClip", "GameObject", "Material", "Avatar"})
+EVIDENCE_TRANSFORM_ID = "orjson.loads+orjson.dumps(OPT_INDENT_2)"
 
 _MODEL3D_FACT_TYPES = {
     "Avatar": "Avatar",
@@ -79,6 +85,9 @@ class UnityObjectExtractionFacts:
 
     records: list[UnityObjectFact] = field(default_factory=list)
     animation_clip_coverage: AnimationClipCoverage | None = None
+    # Evidence mode only (``None`` otherwise): what was observed for each written JSON object,
+    # keyed by output path. A later write to the same path replaces the entry.
+    captures: dict[str, ObjectCapture] | None = None
 
 
 def _model3d_fact_type(unityfs_obj) -> str | None:
@@ -124,11 +133,18 @@ class _PreparedAnimationClip:
     payload: bytes
     relative_path: str
     output_path: Path
+    native_json: Digest | None = None
 
 
-def _read_animation_clip_tree(unityfs_obj, identity: tuple[int, int]) -> tuple[dict, str, bytes]:
+def _read_animation_clip_tree(
+    unityfs_obj, identity: tuple[int, int], *, with_digest: bool = False
+) -> tuple[dict, str, bytes, Digest | None]:
+    native_json: Digest | None = None
     try:
-        tree = unityfs_obj.read_typetree()
+        if with_digest:
+            tree, native_json = unityfs_obj.read_typetree_with_digest()
+        else:
+            tree = unityfs_obj.read_typetree()
     except Exception as exc:
         logger.exception("Failed to decode AnimationClip (%s,%s)", *identity)
         raise ValueError(f"failed to decode AnimationClip {identity}") from exc
@@ -149,7 +165,7 @@ def _read_animation_clip_tree(unityfs_obj, identity: tuple[int, int]) -> tuple[d
             f"AnimationClip {identity} typetree exceeds the "
             f"{_MAX_MODEL3D_CLIP_JSON_BYTES}-byte output limit"
         )
-    return tree, name, payload
+    return tree, name, payload, native_json
 
 
 def _model3d_clip_output_path(
@@ -170,11 +186,13 @@ def _prepare_animation_clip_exports(
     *,
     live2d_bundle: bool,
     already_exported: list[Path],
+    with_digests: bool = False,
 ) -> tuple[
     AnimationClipCoverage,
     dict[int, dict[str, Any]],
     list[_PreparedAnimationClip],
     set[tuple[int, int]],
+    dict[int, Digest],
 ]:
     """Validate loaded clips and preflight every new target before extraction writes."""
 
@@ -221,9 +239,14 @@ def _prepare_animation_clip_exports(
         container_targets.add(save_path)
 
     typetrees: dict[int, dict[str, Any]] = {}
+    native_digests: dict[int, Digest] = {}
     for identity, (_unityfs_path, obj) in container_identities.items():
-        tree, _name, _payload = _read_animation_clip_tree(obj, identity)
+        tree, _name, _payload, native_json = _read_animation_clip_tree(
+            obj, identity, with_digest=with_digests
+        )
         typetrees[id(obj)] = tree
+        if native_json is not None:
+            native_digests[id(obj)] = native_json
 
     try:
         object_table = list(unity_file.objects)
@@ -245,6 +268,7 @@ def _prepare_animation_clip_exports(
             typetrees,
             [],
             set(container_identities),
+            native_digests,
         )
 
     table_identities: set[tuple[int, int]] = set()
@@ -269,7 +293,9 @@ def _prepare_animation_clip_exports(
     total_bytes = 0
     planned_targets: set[Path] = set()
     for obj, identity in non_container_objects:
-        tree, name, payload = _read_animation_clip_tree(obj, identity)
+        tree, name, payload, native_json = _read_animation_clip_tree(
+            obj, identity, with_digest=with_digests
+        )
         typetrees[id(obj)] = tree
         total_bytes += len(payload)
         if total_bytes > _MAX_MODEL3D_CLIP_TRANSACTION_BYTES:
@@ -297,6 +323,7 @@ def _prepare_animation_clip_exports(
                 payload=payload,
                 relative_path=relative_path,
                 output_path=target,
+                native_json=native_json,
             )
         )
 
@@ -317,6 +344,7 @@ def _prepare_animation_clip_exports(
         typetrees,
         prepared,
         set(container_identities),
+        native_digests,
     )
 
 
@@ -370,6 +398,7 @@ def _write_non_container_animation_clips(
     published: list[tuple[Path, int, int]] = []
     exported_count_before = len(exported_files)
     fact_count_before = len(extraction_facts.records)
+    captured_paths: list[str] = []
     try:
         for clip in prepared:
             relative_parent = clip.output_path.parent.relative_to(root)
@@ -430,9 +459,27 @@ def _write_non_container_animation_clips(
                     animation_clip_name=clip.animation_clip_name,
                 )
             )
+            if extraction_facts.captures is not None:
+                if clip.native_json is None:
+                    raise ValueError(f"AnimationClip {clip.identity} has no native JSON digest")
+                # ``clip.payload`` is the very object written above.
+                extraction_facts.captures[clip.relative_path] = ObjectCapture(
+                    file_index=clip.identity[0],
+                    path_id=clip.identity[1],
+                    class_id=74,
+                    unity_type="AnimationClip",
+                    native_json=clip.native_json,
+                    payload=Digest.of(clip.payload),
+                    transform_id=EVIDENCE_TRANSFORM_ID,
+                    transform_version=json.__version__,
+                )
+                captured_paths.append(clip.relative_path)
     except Exception as exc:
         del exported_files[exported_count_before:]
         del extraction_facts.records[fact_count_before:]
+        if extraction_facts.captures is not None:
+            for captured_path in captured_paths:
+                extraction_facts.captures.pop(captured_path, None)
         cleanup_errors = _remove_created_clip_outputs(published, staged_paths, created_directories)
         if cleanup_errors:
             raise RuntimeError(
@@ -585,24 +632,43 @@ def _extract_audio_clip(unityfs_obj, save_path: Path, exported_files: list[Path]
         exported_files.append(sample_path)
 
 
+@dataclass(slots=True)
+class _WriteCapture:
+    """Evidence mode: digests observed while one JSON object was read and written."""
+
+    native_json: Digest | None = None
+    payload: Digest | None = None
+
+
 def _extract_unknown_object(
     unityfs_obj,
     unityfs_path: str,
     save_path: Path,
     exported_files: list[Path],
     typetree: Any = _UNSET_TYPETREE,
+    capture: _WriteCapture | None = None,
 ) -> Any:
     logger.warning(
         "Unknown type %s of %s, extracting typetree",
         unityfs_obj.type.name,
         unityfs_path,
     )
-    tree = unityfs_obj.read_typetree() if typetree is _UNSET_TYPETREE else typetree
+    if typetree is not _UNSET_TYPETREE:
+        # A pre-read tree brings its own native digest in ``capture`` (evidence mode).
+        tree = typetree
+    elif capture is None:
+        tree = unityfs_obj.read_typetree()
+    else:
+        tree, capture.native_json = unityfs_obj.read_typetree_with_digest()
     try:
         json.dumps(tree)
     except (ValueError, TypeError):
         logger.warning("Failed to serialize %s, skipping", tree)
-    atomic_write_bytes(save_path, json.dumps(tree, option=json.OPT_INDENT_2))
+    payload = json.dumps(tree, option=json.OPT_INDENT_2)
+    atomic_write_bytes(save_path, payload)
+    if capture is not None:
+        # The digest is taken of the very bytes object that was just written.
+        capture.payload = Digest.of(payload)
     exported_files.append(save_path)
     return tree
 
@@ -622,6 +688,7 @@ def _extract_one_object(
     post_process_movie_bundles: list[tuple[Path, list[dict]]],
     exported_files: list[Path],
     animation_clip_trees: dict[int, dict[str, Any]] | None = None,
+    capture: _WriteCapture | None = None,
 ) -> str | None:
     object_type = unityfs_obj.type.name
     if object_type == "MonoBehaviour":
@@ -672,6 +739,7 @@ def _extract_one_object(
             save_path,
             exported_files,
             (animation_clip_trees or {}).get(id(unityfs_obj), _UNSET_TYPETREE),
+            capture,
         )
         if _model3d_fact_type(unityfs_obj) == "AnimationClip":
             clip_name = tree.get("m_Name") if isinstance(tree, dict) else None
@@ -705,6 +773,43 @@ def _write_motion_jobs(
             exported_files.append(motion_path)
 
 
+def _single_written_path(written_paths: list[str], unityfs_path: str) -> str:
+    if len(written_paths) != 1:
+        raise ValueError(
+            f"{unityfs_path} wrote {len(written_paths)} files; object evidence needs exactly one"
+        )
+    return written_paths[0]
+
+
+def _object_capture(
+    unityfs_obj,
+    identity: tuple[str, int, int],
+    fact_type: str,
+    write_capture: _WriteCapture | None,
+    unityfs_path: str,
+) -> ObjectCapture:
+    """Assemble the evidence for one object, or refuse: a half-observed object is not evidence."""
+
+    class_id = getattr(unityfs_obj, "class_id", None)
+    if (
+        write_capture is None
+        or write_capture.native_json is None
+        or write_capture.payload is None
+        or type(class_id) is not int
+    ):
+        raise ValueError(f"object evidence is incomplete for {fact_type} at {unityfs_path}")
+    return ObjectCapture(
+        file_index=identity[1],
+        path_id=identity[2],
+        class_id=class_id,
+        unity_type=fact_type,
+        native_json=write_capture.native_json,
+        payload=write_capture.payload,
+        transform_id=EVIDENCE_TRANSFORM_ID,
+        transform_version=json.__version__,
+    )
+
+
 def extract_unity_objects(
     unity_file,
     output_root: Path,
@@ -724,6 +829,8 @@ def extract_unity_objects(
     animation_clip_trees: dict[int, dict[str, Any]] | None = None
     prepared_non_container_clips: list[_PreparedAnimationClip] = []
     container_clip_identities: set[tuple[int, int]] = set()
+    native_digests: dict[int, Digest] = {}
+    captures = extraction_facts.captures if extraction_facts is not None else None
 
     if extraction_facts is not None:
         try:
@@ -732,12 +839,14 @@ def extract_unity_objects(
                 animation_clip_trees,
                 prepared_non_container_clips,
                 container_clip_identities,
+                native_digests,
             ) = _prepare_animation_clip_exports(
                 unity_file,
                 output_root,
                 bundle_name,
                 live2d_bundle=live2d_bundle,
                 already_exported=exported_files,
+                with_digests=captures is not None,
             )
         except Exception:
             logger.exception("Failed to preflight opt-in AnimationClip extraction")
@@ -764,6 +873,10 @@ def extract_unity_objects(
 
         try:
             exported_count_before = len(exported_files)
+            write_capture = _WriteCapture() if captures is not None else None
+            if write_capture is not None:
+                # A container clip was read, and its native JSON digested, during preflight.
+                write_capture.native_json = native_digests.get(id(unityfs_obj))
             animation_clip_name = _extract_one_object(
                 unity_file,
                 unityfs_path,
@@ -779,6 +892,7 @@ def extract_unity_objects(
                 post_process_movie_bundles,
                 exported_files,
                 animation_clip_trees,
+                write_capture,
             )
             fact_type = _model3d_fact_type(unityfs_obj) if extraction_facts is not None else None
             identity = (
@@ -806,6 +920,8 @@ def extract_unity_objects(
                         for record in extraction_facts.records
                         if record.path != relative_path
                     ]
+                    if captures is not None:
+                        captures.pop(relative_path, None)
                 if fact_type is not None and written_paths and identity is None:
                     logger.error(
                         "Cannot record %s at %s: stable Unity identity is unavailable",
@@ -815,6 +931,15 @@ def extract_unity_objects(
                     raise ValueError(
                         f"cannot record {fact_type} at {unityfs_path}: "
                         "stable Unity identity unavailable"
+                    )
+                if (
+                    captures is not None
+                    and fact_type in EVIDENCE_FACT_TYPES
+                    and identity is not None
+                    and written_paths
+                ):
+                    captures[_single_written_path(written_paths, unityfs_path)] = _object_capture(
+                        unityfs_obj, identity, fact_type, write_capture, unityfs_path
                     )
                 if fact_type is not None and identity is not None:
                     for relative_path in written_paths:
