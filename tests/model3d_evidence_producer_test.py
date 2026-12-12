@@ -162,9 +162,10 @@ def test_a_file_that_changed_after_extraction_is_refused_and_nothing_is_recorded
     clip = root / CLIP_PATH
     clip.write_bytes(tamper(clip.read_bytes()))
     evidence = _collector()
+    facts = _facts(evidence)
 
     with pytest.raises(Model3DEvidenceError):
-        _produce(root, outputs, _facts(evidence))
+        _produce(root, outputs, facts)
 
     assert evidence.output_keys() == frozenset()
 
@@ -197,8 +198,9 @@ def test_swapping_a_file_between_validation_and_open_is_caught_with_evidence(
     monkeypatch.setattr(producer_module, "validate_contained_file", swap_after_validation)
 
     root, outputs = _root(tmp_path)
+    facts = _facts(_collector())
     with pytest.raises(Model3DEvidenceError, match="recorded digest"):
-        _produce(root, outputs, _facts(_collector()))
+        _produce(root, outputs, facts)
 
     # Without evidence the producer silently reads the swapped bytes: the race this closes.
     root2, outputs2 = _root(tmp_path / "legacy")
@@ -210,10 +212,10 @@ def test_swapping_a_file_between_validation_and_open_is_caught_with_evidence(
 
 def test_a_fact_without_an_object_row_is_refused(tmp_path: Path) -> None:
     root, outputs = _root(tmp_path)
-    evidence = _collector(rows=(AVATAR_PATH,))
+    facts = _facts(_collector(rows=(AVATAR_PATH,)))
 
     with pytest.raises(Model3DEvidenceError, match="no object evidence"):
-        _produce(root, outputs, _facts(evidence))
+        _produce(root, outputs, facts)
 
 
 def test_an_unfinalized_capture_is_refused(tmp_path: Path) -> None:
@@ -224,8 +226,10 @@ def test_an_unfinalized_capture_is_refused(tmp_path: Path) -> None:
         objects={},
     )
 
+    facts = replace(_facts(None), capture=capture)
+
     with pytest.raises(Model3DEvidenceError, match="not finalized"):
-        _produce(root, outputs, replace(_facts(None), capture=capture))
+        _produce(root, outputs, facts)
 
 
 def test_facts_without_evidence_produce_the_same_candidate_as_before(tmp_path: Path) -> None:

@@ -198,7 +198,8 @@ def _finalize_model3d_evidence(facts: Model3DExtractionFacts) -> Model3DExtracti
             transform_id=observed.transform_id,
             transform_version=observed.transform_version,
         )
-    return replace(facts, capture=None, evidence=collector)
+    finalized: Model3DExtractionFacts = replace(facts, capture=None, evidence=collector)
+    return finalized
 
 
 async def extract_asset_bundle(

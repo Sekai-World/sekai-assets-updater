@@ -149,7 +149,8 @@ class Digest:
 
 
 def _is_int(value: object, *, minimum: int | None = 0) -> bool:
-    return type(value) is int and (minimum is None or value >= minimum)
+    # ``type(...) is int`` also excludes ``bool`` and every other ``int`` subclass.
+    return isinstance(value, int) and type(value) is int and (minimum is None or value >= minimum)
 
 
 def _int(value: object, field: str, *, minimum: int | None = 0) -> int:
@@ -209,6 +210,26 @@ def _digest_and_size(value: object, field: str) -> tuple[str, int]:
     return _digest(record["sha256"], f"{field}.sha256"), _int(record["size"], f"{field}.size")
 
 
+def _check_serialized_entry(
+    entry: Mapping[str, Any], field: str, index: int, by_file: dict[int, int]
+) -> None:
+    file_index = _int(entry["file_index"], f"{field}.file_index")
+    if entry["resource_index"] is not None:
+        _fail(f"{field}.resource_index must be null for a serialized file")
+    if file_index in by_file:
+        _fail(f"{field}.file_index repeats {file_index}")
+    by_file[file_index] = index
+
+
+def _check_resource_entry(entry: Mapping[str, Any], field: str, resources: set[int]) -> None:
+    resource_index = _int(entry["resource_index"], f"{field}.resource_index")
+    if entry["file_index"] is not None:
+        _fail(f"{field}.file_index must be null for a resource")
+    if resource_index in resources:
+        _fail(f"{field}.resource_index repeats {resource_index}")
+    resources.add(resource_index)
+
+
 def _entry_index(entries: list[Any]) -> dict[int, int]:
     """Validate the entry table and return ``file_index -> entry_ordinal``."""
 
@@ -222,19 +243,9 @@ def _entry_index(entries: list[Any]) -> dict[int, int]:
         _int(entry["entry_size"], f"{field}.entry_size")
         kind = entry["kind"]
         if kind == ENTRY_SERIALIZED_FILE:
-            file_index = _int(entry["file_index"], f"{field}.file_index")
-            if entry["resource_index"] is not None:
-                _fail(f"{field}.resource_index must be null for a serialized file")
-            if file_index in by_file:
-                _fail(f"{field}.file_index repeats {file_index}")
-            by_file[file_index] = index
+            _check_serialized_entry(entry, field, index, by_file)
         elif kind == ENTRY_RESOURCE:
-            resource_index = _int(entry["resource_index"], f"{field}.resource_index")
-            if entry["file_index"] is not None:
-                _fail(f"{field}.file_index must be null for a resource")
-            if resource_index in resources:
-                _fail(f"{field}.resource_index repeats {resource_index}")
-            resources.add(resource_index)
+            _check_resource_entry(entry, field, resources)
         else:
             _fail(f"{field}.kind is not a known entry kind")
     return by_file
@@ -310,15 +321,85 @@ def _validate_objects(objects: list[Any], by_file: dict[int, int]) -> list[tuple
     return payloads
 
 
+class _OutputRules:
+    """What the output rows validated so far imply for the rows after them."""
+
+    def __init__(self, payloads: list[tuple[str, int, str]]) -> None:
+        self.payloads = payloads
+        self.used_rows: set[int] = set()
+        self.by_key: dict[str, tuple[str, int]] = {}
+
+
+def _output_lists(output: Mapping[str, Any], field: str) -> tuple[list[Any], list[Any]]:
+    return (
+        _list(output["sources"], f"{field}.sources"),
+        _list(output["inputs"], f"{field}.inputs"),
+    )
+
+
+def _check_payload_identical_output(
+    output: Mapping[str, Any],
+    field: str,
+    key: str,
+    fingerprint: tuple[str, int],
+    rules: _OutputRules,
+) -> None:
+    sources, inputs = _output_lists(output, field)
+    if len(sources) != 1 or inputs or output["digest_origin"] is not None:
+        _fail(f"{field} must have exactly one source and no inputs or digest origin")
+    row = _int(sources[0], f"{field}.sources[0]")
+    if row >= len(rules.payloads) or row in rules.used_rows:
+        _fail(f"{field}.sources[0] is out of range or already bound")
+    row_digest, row_size, row_path = rules.payloads[row]
+    if (row_digest, row_size) != fingerprint:
+        _fail(f"{field} bytes differ from object row {row}'s payload")
+    if row_path != key:
+        _fail(f"{field}.key must be the path of its source object row {row}")
+    rules.used_rows.add(row)
+
+
+def _check_bytes_only_output(output: Mapping[str, Any], field: str) -> None:
+    sources, inputs = _output_lists(output, field)
+    if sources or inputs or output["digest_origin"] != DIGEST_ORIGIN_POST_WRITE_READ:
+        _fail(f"{field} must have no sources or inputs and a post-write digest origin")
+
+
+def _check_derived_output(output: Mapping[str, Any], field: str, earlier: set[str]) -> None:
+    sources, inputs = _output_lists(output, field)
+    if sources or output["digest_origin"] is not None:
+        _fail(f"{field} must have no object sources and no digest origin")
+    if len(set(inputs)) != len(inputs):
+        _fail(f"{field}.inputs repeats a key")
+    if not all(isinstance(item, str) and item in earlier for item in inputs):
+        _fail(f"{field}.inputs must name earlier output keys")
+
+
+def _check_output_binding(
+    output: Mapping[str, Any],
+    field: str,
+    key: str,
+    fingerprint: tuple[str, int],
+    rules: _OutputRules,
+) -> None:
+    binding = output["binding"]
+    if binding == BINDING_PAYLOAD_IDENTICAL:
+        _check_payload_identical_output(output, field, key, fingerprint, rules)
+    elif binding == BINDING_BYTES_ONLY:
+        _check_bytes_only_output(output, field)
+    elif binding == BINDING_DERIVED:
+        _check_derived_output(output, field, set(rules.by_key))
+    else:
+        _fail(f"{field}.binding is not a known binding")
+
+
 def _validate_outputs(
     outputs: list[Any], payloads: list[tuple[str, int, str]]
 ) -> dict[str, tuple[str, int]]:
     """Validate output rows; return ``key -> (sha256, size)``."""
 
-    by_key: dict[str, tuple[str, int]] = {}
+    rules = _OutputRules(payloads)
     folded: set[str] = set()
-    used_rows: set[int] = set()
-    index_outputs = 0
+    index_seen = False
     for index, raw in enumerate(outputs):
         field = f"outputs[{index}]"
         output = _exact_keys(raw, _OUTPUT_KEYS, field)
@@ -328,44 +409,19 @@ def _validate_outputs(
         folded.add(key.casefold())
         if output["role"] not in _ROLES:
             _fail(f"{field}.role is not a known role")
-        size = _int(output["size"], f"{field}.size")
-        digest = _digest(output["sha256"], f"{field}.sha256")
-        sources = _list(output["sources"], f"{field}.sources")
-        inputs = _list(output["inputs"], f"{field}.inputs")
-        binding = output["binding"]
-        origin = output["digest_origin"]
-        _check_role_binding(output["role"], binding, field)
+        fingerprint = (
+            _digest(output["sha256"], f"{field}.sha256"),
+            _int(output["size"], f"{field}.size"),
+        )
+        _output_lists(output, field)
+        _check_role_binding(output["role"], output["binding"], field)
         if output["role"] == ROLE_INDEX:
-            index_outputs += 1
-            if index_outputs > 1 or binding != BINDING_DERIVED:
+            if index_seen or output["binding"] != BINDING_DERIVED:
                 _fail(f"{field} must be the only index output and must be derived")
-        if binding == BINDING_PAYLOAD_IDENTICAL:
-            if len(sources) != 1 or inputs or origin is not None:
-                _fail(f"{field} must have exactly one source and no inputs or digest origin")
-            row = _int(sources[0], f"{field}.sources[0]")
-            if row >= len(payloads) or row in used_rows:
-                _fail(f"{field}.sources[0] is out of range or already bound")
-            row_digest, row_size, row_path = payloads[row]
-            if (row_digest, row_size) != (digest, size):
-                _fail(f"{field} bytes differ from object row {row}'s payload")
-            if row_path != key:
-                _fail(f"{field}.key must be the path of its source object row {row}")
-            used_rows.add(row)
-        elif binding == BINDING_BYTES_ONLY:
-            if sources or inputs or origin != DIGEST_ORIGIN_POST_WRITE_READ:
-                _fail(f"{field} must have no sources or inputs and a post-write digest origin")
-        elif binding == BINDING_DERIVED:
-            if sources or origin is not None:
-                _fail(f"{field} must have no object sources and no digest origin")
-            if len(set(inputs)) != len(inputs):
-                _fail(f"{field}.inputs repeats a key")
-            for input_key in inputs:
-                if not isinstance(input_key, str) or input_key not in by_key:
-                    _fail(f"{field}.inputs must name earlier output keys")
-        else:
-            _fail(f"{field}.binding is not a known binding")
-        by_key[key] = (digest, size)
-    return by_key
+            index_seen = True
+        _check_output_binding(output, field, key, fingerprint, rules)
+        rules.by_key[key] = fingerprint
+    return rules.by_key
 
 
 def _validate_writes(writes: list[Any], by_key: dict[str, tuple[str, int]]) -> None:
@@ -668,6 +724,49 @@ class EvidenceCollector:
         self._objects[path] = row
         self._identities[(file_index, path_id)] = path
 
+    def _check_payload_identical(
+        self, key: str, source_path: str, fingerprint: tuple[str, int]
+    ) -> None:
+        if source_path != key:
+            _fail("a payload_identical output must be keyed by its source object's path")
+        row = self._objects.get(source_path)
+        if row is None:
+            _fail(f"no object row was recorded for source path {source_path!r}")
+        if source_path in self._bound_paths:
+            _fail(f"object row for {source_path!r} is already bound to an output")
+        if (row["payload"]["sha256"], row["payload"]["size"]) != fingerprint:
+            _fail(f"output {key!r} bytes differ from the recorded object payload")
+
+    def _check_output_binding(
+        self,
+        key: str,
+        binding: str,
+        source_path: str | None,
+        input_keys: list[str],
+        digest_origin: str | None,
+        fingerprint: tuple[str, int],
+    ) -> None:
+        if binding == BINDING_PAYLOAD_IDENTICAL:
+            if input_keys or digest_origin is not None or source_path is None:
+                _fail("payload_identical needs one source path and no inputs or digest origin")
+            self._check_payload_identical(key, source_path, fingerprint)
+        elif binding == BINDING_BYTES_ONLY:
+            if (
+                source_path is not None
+                or input_keys
+                or digest_origin != DIGEST_ORIGIN_POST_WRITE_READ
+            ):
+                _fail("bytes_only needs a post_write_read digest origin and no sources or inputs")
+        elif binding == BINDING_DERIVED:
+            if source_path is not None or digest_origin is not None:
+                _fail("derived outputs have no object source and no digest origin")
+            if len(set(input_keys)) != len(input_keys) or not all(
+                item in self._outputs for item in input_keys
+            ):
+                _fail("derived inputs must name distinct, already recorded output keys")
+        else:
+            _fail(f"binding must be one of {sorted(_BINDINGS)}")
+
     def record_output(
         self,
         *,
@@ -696,34 +795,9 @@ class EvidenceCollector:
             or any(output["role"] == ROLE_INDEX for output in self._outputs.values())
         ):
             _fail("the index output must be derived and can be recorded only once")
-        if binding == BINDING_PAYLOAD_IDENTICAL:
-            if input_keys or digest_origin is not None or source_path is None:
-                _fail("payload_identical needs one source path and no inputs or digest origin")
-            if source_path != key:
-                _fail("a payload_identical output must be keyed by its source object's path")
-            row = self._objects.get(source_path)
-            if row is None:
-                _fail(f"no object row was recorded for source path {source_path!r}")
-            if source_path in self._bound_paths:
-                _fail(f"object row for {source_path!r} is already bound to an output")
-            if (row["payload"]["sha256"], row["payload"]["size"]) != (digest, size):
-                _fail(f"output {key!r} bytes differ from the recorded object payload")
-        elif binding == BINDING_BYTES_ONLY:
-            if (
-                source_path is not None
-                or input_keys
-                or digest_origin != (DIGEST_ORIGIN_POST_WRITE_READ)
-            ):
-                _fail("bytes_only needs a post_write_read digest origin and no sources or inputs")
-        elif binding == BINDING_DERIVED:
-            if source_path is not None or digest_origin is not None:
-                _fail("derived outputs have no object source and no digest origin")
-            if len(set(input_keys)) != len(input_keys) or not all(
-                item in self._outputs for item in input_keys
-            ):
-                _fail("derived inputs must name distinct, already recorded output keys")
-        else:
-            _fail(f"binding must be one of {sorted(_BINDINGS)}")
+        self._check_output_binding(
+            key, binding, source_path, input_keys, digest_origin, (digest, size)
+        )
         self._folded.add(key.casefold())
         if binding == BINDING_PAYLOAD_IDENTICAL and source_path is not None:
             self._bound_paths.add(source_path)

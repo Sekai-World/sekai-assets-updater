@@ -360,8 +360,10 @@ def test_a_raising_writer_leaves_a_raised_receipt_and_propagates() -> None:
     def fail(_target: str, _key: str, _payload: bytes) -> None:
         raise OSError("remote refused")
 
+    upload = VerifyingUpload(collector, fail)
+
     with pytest.raises(OSError, match="remote refused"):
-        VerifyingUpload(collector, fail)(TARGET, CLIP_KEY, b'{"m_Name": "clip"}\n')
+        upload(TARGET, CLIP_KEY, b'{"m_Name": "clip"}\n')
 
     assert [write["outcome"] for write in collector.to_document()["writes"]] == ["raised"]
 
@@ -417,6 +419,9 @@ def _drop_writes(document: dict[str, Any]) -> None:
         _set(("writes", 1, "order"), 5),
         _set(("entries", 2, "file_index"), 0),
         _set(("entries", 0, "resource_index"), None),
+        _set(("entries", 0, "file_index"), 5),
+        _set(("entries", 1, "resource_index"), 0),
+        _set(("entries", 0, "kind"), "mystery"),
         _set(("objects", 0, "class_id"), 1),
         _set(("objects", 0, "unity_type"), "Texture2D"),
         _set(("outputs", 0, "role"), ROLE_MANIFEST),
@@ -427,8 +432,10 @@ def _drop_writes(document: dict[str, Any]) -> None:
     ],
 )
 def test_validator_rejects_tampered_or_overreaching_documents(mutate: Any) -> None:
+    document = _mutated(mutate)
+
     with pytest.raises(Model3DEvidenceError):
-        validate_evidence_document(_mutated(mutate))
+        validate_evidence_document(document)
 
 
 def test_validator_rejects_non_objects() -> None:
@@ -648,8 +655,10 @@ def test_record_object_accepts_digests_and_matches_the_byte_form() -> None:
 
 
 def test_record_object_refuses_other_value_types() -> None:
+    collector = _collector()
+
     with pytest.raises(Model3DEvidenceError, match="bytes or a Digest"):
-        _record(_collector(), payload="text")  # type: ignore[arg-type]
+        _record(collector, payload="text")  # type: ignore[arg-type]
 
 
 # --- a bound output must be the object's own path --------------------------------------------
@@ -706,8 +715,10 @@ def test_the_collector_refuses_a_payload_identical_output_under_another_key() ->
 def test_object_rows_are_limited_to_evidence_eligible_class_and_type_pairs(
     class_id: int, unity_type: str
 ) -> None:
+    collector = _collector()
+
     with pytest.raises(Model3DEvidenceError, match="evidence-eligible"):
-        _collector().record_object(
+        collector.record_object(
             path=CLIP_PATH,
             file_index=1,
             path_id=7,
@@ -727,13 +738,16 @@ def test_object_rows_are_limited_to_evidence_eligible_class_and_type_pairs(
 def test_the_collector_refuses_a_role_that_does_not_fit_the_binding(
     role: str, binding: str
 ) -> None:
+    collector = _collector()
+    origin = DIGEST_ORIGIN_POST_WRITE_READ if binding == BINDING_BYTES_ONLY else None
+
     with pytest.raises(Model3DEvidenceError, match="does not fit"):
-        _collector().record_output(
+        collector.record_output(
             key="model3d/x.json",
             role=role,
             payload=b"{}",
             binding=binding,
-            digest_origin=DIGEST_ORIGIN_POST_WRITE_READ if binding == BINDING_BYTES_ONLY else None,
+            digest_origin=origin,
         )
 
 

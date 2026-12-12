@@ -79,7 +79,8 @@ def test_snapshot_is_converted_to_plain_provenance(snapshot_type: type[_FakeSnap
             "label": "hero.bundle",
         }
     ]
-    assert loaded.sha256 == DIGEST and loaded.size == len(DATA)
+    assert loaded.sha256 == DIGEST
+    assert loaded.size == len(DATA)
     assert [(e.entry_ordinal, e.kind, e.file_index, e.resource_index) for e in loaded.entries] == [
         (0, ENTRY_RESOURCE, None, 0),
         (1, ENTRY_SERIALIZED_FILE, 0, None),

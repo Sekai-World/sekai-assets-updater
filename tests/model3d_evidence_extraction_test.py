@@ -214,7 +214,8 @@ def test_the_whole_chain_binds_snapshot_objects_files_and_writes(
 
     exported, facts = world.extract(collect_model3d_evidence=True)
 
-    assert facts.capture is None and facts.evidence is not None
+    assert facts.capture is None
+    assert facts.evidence is not None
     result = world.produce(exported, facts)
     assert result.candidate is not None
     uploaded = world.publish(result.candidate, facts.evidence)
@@ -391,7 +392,8 @@ def test_evidence_changes_nothing_but_the_capture(
     on = _World(tmp_path / "on", monkeypatch)
     exported_on, facts_on = on.extract(collect_model3d_evidence=True)
 
-    assert off.loader.calls == [] and len(on.loader.calls) == 1
+    assert off.loader.calls == []
+    assert len(on.loader.calls) == 1
     assert _files(off.root) == _files(on.root)
     assert [Path(path).relative_to(off.root) for path in exported_off] == [
         Path(path).relative_to(on.root) for path in exported_on
@@ -449,12 +451,15 @@ def test_a_failed_non_container_clip_write_leaves_no_capture_fact_or_file(tmp_pa
     exported: list[Path] = []
 
     # The second clip has no native digest, so the write fails after the first was captured.
+    prepared = [clip(7, Digest.of(b"{}")), clip(8, None)]
     with pytest.raises(ValueError, match="no native JSON digest"):
         unity_objects._write_non_container_animation_clips(
-            [clip(7, Digest.of(b"{}")), clip(8, None)], tmp_path, BUNDLE, exported, facts
+            prepared, tmp_path, BUNDLE, exported, facts
         )
 
-    assert facts.captures == {} and facts.records == [] and exported == []
+    assert facts.captures == {}
+    assert facts.records == []
+    assert exported == []
     assert not list(tmp_path.rglob("*.anim"))
 
 
@@ -470,32 +475,44 @@ def test_evidence_off_never_touches_the_snapshot_loader(
     _exported, facts = world.extract()
 
     assert world.loader.calls == []
-    assert facts.capture is None and facts.evidence is None
+    assert facts.capture is None
+    assert facts.evidence is None
 
 
 def test_evidence_requires_fact_collection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     world = _World(tmp_path, monkeypatch)
+    extraction = bundle_module.extract_asset_bundle(
+        AnyPath(world.bundle_path),
+        {"bundleName": BUNDLE},
+        AnyPath(world.root),
+        unity_version=UNITY_VERSION,
+        config=world.config,
+        collect_model3d_evidence=True,
+    )
 
     with pytest.raises(Model3DEvidenceError, match="fact collection"):
-        asyncio.run(
-            bundle_module.extract_asset_bundle(
-                AnyPath(world.bundle_path),
-                {"bundleName": BUNDLE},
-                AnyPath(world.root),
-                unity_version=UNITY_VERSION,
-                config=world.config,
-                collect_model3d_evidence=True,
-            )
-        )
+        asyncio.run(extraction)
+
+    assert world.loader.calls == []
+
+
+def test_the_worker_refuses_evidence_without_fact_collection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _World(tmp_path, monkeypatch)
+    bundle_path = world.bundle_path.as_posix()
+    root = world.root.as_posix()
+
     with pytest.raises(Model3DEvidenceError, match="fact collection"):
         sync_worker._extract_bundle_files_sync(
-            world.bundle_path.as_posix(),
+            bundle_path,
             {"bundleName": BUNDLE},
-            world.root.as_posix(),
+            root,
             UNITY_VERSION,
             ("png",),
             collect_model3d_evidence=True,  # type: ignore[arg-type]  # the refusal is at runtime
         )
+
     assert world.loader.calls == []
 
 
@@ -575,7 +592,8 @@ def test_finalization_records_only_surviving_facts(
 
     finalized = bundle_module._finalize_model3d_evidence(replace(facts, object_records=survivors))
 
-    assert finalized.evidence is not None and finalized.capture is None
+    assert finalized.evidence is not None
+    assert finalized.capture is None
     assert {row["unity_type"] for row in finalized.evidence.to_document()["objects"]} == {
         "AnimationClip"
     }
