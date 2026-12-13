@@ -178,19 +178,19 @@ wheels = [
 
 [[package]]
 name = "opendal"
-version = "0.47.12"
+version = "0.48.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/e9/ed/ade08a0ad225bae7042579bac3976428e53cf434ee7cd2a5b9d70fc2ac4c/opendal-0.47.12.tar.gz", hash = "sha256:543fa5857858012bbb57c0ba8734209d4a3e531599ca976ee23dc60920dfcd95", size = 2092470, upload-time = "2026-10-18T06:32:18.49Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/df/9e/86547b89dd529be5c8e4879c1dfb4721cecab93ec8b704f007fad9385e6a/opendal-0.48.0.tar.gz", hash = "sha256:0468201a69faa89b2dcdba3df81b2cd3ed8108334283db95b9f227fd9ab78c06", size = 3018261, upload-time = "2026-12-08T08:07:09.146Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/bc/28/8f29ef54bcf8f174a048724904d8ae48ab83212bec26b7b7e0357ac1fb0b/opendal-0.47.12-cp311-abi3-macosx_10_12_x86_64.whl", hash = "sha256:d0e3bd5c42a1168c57375be839ecdb4ff73abf87f959c47d5f439237edbdaeb5", size = 18894476, upload-time = "2026-10-18T06:31:25.713Z" },
-    { url = "https://files.pythonhosted.org/packages/5c/6d/68d975cae19e3ef5d4525aab16cfa8161f35cd40191414b54fd15637c249/opendal-0.47.12-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:2f92c72b35282f3879a538e53ac192b31a9b638c4727e4d44072084a2a0449d7", size = 17288120, upload-time = "2026-10-18T06:31:28.706Z" },
-    { url = "https://files.pythonhosted.org/packages/7b/c6/a6094250018e2619189e0ff84f64075e4257c5b78de4d58adb746d20bce2/opendal-0.47.12-cp311-abi3-manylinux_2_17_armv7l.manylinux2014_armv7l.whl", hash = "sha256:d7042ebb35892b4025a5573bf3297c057b4afa28364237c19e4a3aa112c6afd6", size = 18064996, upload-time = "2026-10-18T06:31:32.039Z" },
-    { url = "https://files.pythonhosted.org/packages/5d/84/681cd4099c1bebf503129bee424356e57b73d4db07bfffafab626f64f0a3/opendal-0.47.12-cp311-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:c6be9b8b6ef2acfd76cc5f5ef91f7b73188a8710ba7e62e92b2cb6c1aecc2eba", size = 19377766, upload-time = "2026-10-18T06:31:35.119Z" },
-    { url = "https://files.pythonhosted.org/packages/17/d3/84b81eff8184ca788431d491643530235923fb7c7bbceac50ffbd9c0440c/opendal-0.47.12-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:043c0767f884b8ba86c77dcc47dee3681a97c67f42f08ee1d23c9ec5c325c3bf", size = 18238011, upload-time = "2026-10-18T06:31:38.061Z" },
-    { url = "https://files.pythonhosted.org/packages/c5/8f/2e669e92892d6e2f91d7a2ff902d4bff89f2498a1b98c6dacd264f4b2b7f/opendal-0.47.12-cp311-abi3-musllinux_1_1_aarch64.whl", hash = "sha256:c52484ffc20882c680155b0f87e014881f2cd4d3a8d9189f40716c5625df3f96", size = 18582998, upload-time = "2026-10-18T06:31:40.704Z" },
-    { url = "https://files.pythonhosted.org/packages/de/14/94f9d4b783d564a8f81903d02720dde45f8a4c1278b4b4f634756f179f08/opendal-0.47.12-cp311-abi3-musllinux_1_1_armv7l.whl", hash = "sha256:5b661df1cc863f0c29c1c21baec4b817f001f57551eb8356d3ef696afa45be38", size = 18361902, upload-time = "2026-10-18T06:31:43.623Z" },
-    { url = "https://files.pythonhosted.org/packages/47/fa/5d48312498cb5539fae3da488ae883708554f9c4c6e287eb030c8dbf2001/opendal-0.47.12-cp311-abi3-musllinux_1_1_x86_64.whl", hash = "sha256:cc8bda3138296e5445fe9c73e50a2d12adc596e3add129e25c55b4cdd2c3f98c", size = 19596796, upload-time = "2026-10-18T06:31:46.958Z" },
-    { url = "https://files.pythonhosted.org/packages/05/98/a7488114cbffe137ac4140a151342237209a7a1a1f887fca4bd1c22b2c73/opendal-0.47.12-cp311-abi3-win_amd64.whl", hash = "sha256:60e14f85e7d464175bd2b5bf6c80038662b5525871dd08b124dc2778f72f6773", size = 20633300, upload-time = "2026-10-18T06:31:49.997Z" },
+    { url = "https://files.pythonhosted.org/packages/59/26/9c501a4d88e75b119d3d952fdac3937783f6d7c89592ffa6bbc3927982fc/opendal-0.48.0-cp311-abi3-macosx_10_12_x86_64.whl", hash = "sha256:5b0f9d56572893b3e3d1fd19c4d31831d0479a5c464aca70ce12e974a17c9ef8", size = 22775022, upload-time = "2026-12-08T08:06:25.428Z" },
+    { url = "https://files.pythonhosted.org/packages/f8/8f/3793a1df7b9686d9ea07cc777d516eb36561566c97803a2fac60abe2171b/opendal-0.48.0-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:c7e1c76fc34d8692d3e1ea8c4ff7878b5fc8021befc50b7c1df426f9826182b1", size = 20928946, upload-time = "2026-12-08T08:06:28.134Z" },
+    { url = "https://files.pythonhosted.org/packages/68/dc/0a6e57edeb93bae147e79df01ce0423582ca84a15a8fd3ce04af2f180a1e/opendal-0.48.0-cp311-abi3-manylinux2014_armv7l.manylinux_2_17_armv7l.whl", hash = "sha256:1a4a0fa429352404d5560d0658189591f11abced7751c1e59256b351f88fb6ec", size = 21047303, upload-time = "2026-12-08T08:06:30.35Z" },
+    { url = "https://files.pythonhosted.org/packages/04/6a/630acfe110798007facf148733b3776db13c8a6a8ae12a55fc5902bda248/opendal-0.48.0-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:28a5fdd71d19d0250c2e672b79fbdd40222c7f8a011453cde67a171d5edf35d0", size = 23486871, upload-time = "2026-12-08T08:06:32.667Z" },
+    { url = "https://files.pythonhosted.org/packages/32/70/592c3a236bd1243bd305082d9d78a7756454e0371774ec28bbafa6d1f9ac/opendal-0.48.0-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:f693d908fbbaef517a72efdd2f826339141584acee46f01a363ff0a439ef42e9", size = 22137242, upload-time = "2026-12-08T08:06:35.23Z" },
+    { url = "https://files.pythonhosted.org/packages/36/64/f4bce771db20999243a7e8b37992c223a75fda5a65dc60e82c4ccbcfa31a/opendal-0.48.0-cp311-abi3-musllinux_1_1_aarch64.whl", hash = "sha256:abfefab693f85408fcc27b22611609cc131d3182017ee8ba2b1a0e907d14ece4", size = 22511089, upload-time = "2026-12-08T08:06:37.556Z" },
+    { url = "https://files.pythonhosted.org/packages/99/ec/f045bfbbe1db723f8aadae70a7ad9c9f530434e82b792b9c3135139d5608/opendal-0.48.0-cp311-abi3-musllinux_1_1_armv7l.whl", hash = "sha256:accece4686df4f7262e84d0fa80f17fd3f7c8177bda257f5bfa239758a9ee706", size = 21348998, upload-time = "2026-12-08T08:06:39.966Z" },
+    { url = "https://files.pythonhosted.org/packages/6a/35/86155bf77f99bb001845df242df8b631968d4264198c861ed29ae4f80832/opendal-0.48.0-cp311-abi3-musllinux_1_1_x86_64.whl", hash = "sha256:38df28ce9b8d4d4978c05a83d90177bce8a58053b5ae837187c9d20ffb783c98", size = 23689367, upload-time = "2026-12-08T08:06:42.396Z" },
+    { url = "https://files.pythonhosted.org/packages/5f/33/3bcad63c96c95de3aee45ac142bba48edaba05d2b893a01a1d7b9951b641/opendal-0.48.0-cp311-abi3-win_amd64.whl", hash = "sha256:7231a5e62a500fe63c6d4debf2e5d87a087f01c863da06b2d3225b819ff4805a", size = 24935457, upload-time = "2026-12-08T08:06:45.032Z" },
 ]
 
 [[package]]
@@ -406,7 +406,7 @@ requires-dist = [
     { name = "cridecoder", specifier = ">=0.3.5" },
     { name = "idna", specifier = "==3.20" },
     { name = "olefile", specifier = "==0.47" },
-    { name = "opendal", specifier = "==0.47.12" },
+    { name = "opendal", specifier = "==0.48.0" },
     { name = "orjson", specifier = "==3.13.0" },
     { name = "pillow", specifier = "==13.0.0" },
     { name = "pjsekai-scores-rs", specifier = "==0.6.1" },
