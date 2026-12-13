@@ -1,10 +1,11 @@
 # Model3D opt-in Python evidence path (Issue #100, step 4) — design
 
-Status: **proposal for review, nothing implemented.** D1 (A1), D3 (strict
-failure) and D5 (byte-level FBX evidence) were decided in review; §8 lists what
-is still open. Written against `origin/main`
-at `920034e` (updater, `unity-rs==0.7.1`) and unity-rs `main`. Line numbers are
-from that updater commit.
+Status: **updater slices 2–4 are implemented behind explicit opt-in parameters
+(§7); the unity-rs binding (slice 1) and every live caller (slice 5) are not.**
+D1 (A1), D3 (strict failure) and D5 (byte-level FBX evidence) were decided in
+review; §8 lists what is still open. Written against `origin/main` at `920034e`
+(updater, `unity-rs==0.7.1`) and unity-rs `main`. Line numbers are from that
+updater commit; they describe the code before this work.
 
 ## 1. Goal and non-goals
 
@@ -140,22 +141,27 @@ Requirements for that PR (acceptance, not implementation):
 
 One helper, used only on the opt-in path:
 
-1. `os.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)`; `fstat` must be a regular
-   file; size must be `0 < size ≤ maximum_snapshot_bytes` (hard cap 512 MiB).
-   Follow the component checks of `model3d_rclone._check_path_components` /
-   `_open_pinned_file` (`model3d_rclone.py:345-398`) by lifting the generic parts
-   into `updater/security.py` rather than importing private rclone helpers. Its
-   rclone-specific mode and ownership checks, and its rejection of group/world-
-   writable ancestors, are rclone policy; applying the last one to the bundle
-   cache is an open question (§8.6).
+1. `model3d_evidence.read_pinned_file(root, relative)` opens every component below
+   `root` relative to its parent with `O_NOFOLLOW | O_CLOEXEC` (a symlink anywhere
+   below `root` is refused), `fstat` must be a regular file and its size at most
+   `MAXIMUM_SNAPSHOT_BYTES` (512 MiB). The helper lives in `model3d_evidence.py`
+   rather than `updater/security.py`; it does not check `root`'s own ancestors (the
+   caller's job, as for `validate_contained_file`) and it accepts an empty file,
+   because a zero-length bundle is already refused by the UnityFS header check in
+   step 3. rclone's mode, ownership and group/world-writable-ancestor policy is not
+   applied (open question §8.6).
 2. Read exactly `size` bytes, then require a further read to return EOF
    (detects growth). Re-`fstat`; `st_dev`, `st_ino`, `st_size`, `st_mtime_ns`
    must be unchanged. This is a best-effort tripwire; **the digest is what is
    trusted**, not the stat tuple.
-3. `data = bytes(...)`, `digest = sha256(data)`. The UnityFS declared size must
-   equal `len(data)` (same rule as `net/integrity.py:53`).
+3. `data = bytes(...)`, `digest = sha256(data)`. The UnityFS header must be valid and
+   its declared size must equal `len(data)` (`net/integrity.validate_unityfs_header`,
+   the rule `validate_unityfs_bundle` applies to a download).
 4. `UnityFsSnapshot.load(data, digest, ...)`; the loader hashes the owned bytes
-   again, and the Python side asserts `snapshot.sha256 == digest`.
+   again, and the Python side refuses a snapshot whose digest or size differs. The
+   loader record (name, version, budget, usage) and the entry table are validated
+   by constructing the collector inside `acquire_bundle_snapshot`, before any output
+   is written; a loader that does not report its version is refused.
 
 ### 4.3 Evidence schema v1
 
@@ -170,31 +176,37 @@ absolute paths appear anywhere.
     "sha256": "…", "size": 123456,
     "origin": "extraction_read",                 // v1: only this value
     "observed": {"st_size": 123456, "st_mtime_ns": 1, "st_dev": 1, "st_ino": 1}, // tripwire data, not identity
-    "loader": {"name": "unity-rs.load_unityfs_v8_snapshot", "version": "0.8.0",
+    "loader": {"name": "unity-rs.UnityFsSnapshot.load", "version": "0.8.0",
                "budget": {…effective…}, "usage": {…}},
     "unity_version": "<project UNITY_VERSION>"
   },
   "entries": [                                   // verbatim from the real loader
-    {"entry_ordinal": 0, "entry_size": 99, "kind": "resource", "resource_index": 0},
-    {"entry_ordinal": 1, "entry_size": 12, "kind": "serialized_file", "file_index": 0}
+    {"entry_ordinal": 0, "entry_size": 99, "kind": "resource",
+     "file_index": null, "resource_index": 0},
+    {"entry_ordinal": 1, "entry_size": 12, "kind": "serialized_file",
+     "file_index": 0, "resource_index": null}
   ],
   "objects": [                                   // only objects whose output was written
     {
       "row": 0,
+      "path": "<extraction-root-relative output path>",   // links the row to its output file
       "entry_ordinal": 1, "file_index": 0, "path_id": 7, "class_id": 74,
       "unity_type": "AnimationClip",
-      "native_json": {"sha256": "…", "size": 4096},       // raw read_type_tree_json bytes
-      "transform": {"id": "orjson.loads+orjson.dumps(OPT_INDENT_2)", "orjson": "3.x"},
+      "native_json": {"sha256": "…", "size": 4096},       // UTF-8 of the JSON text read_type_tree_json returned
+      "transform": {"id": "orjson.loads+orjson.dumps(OPT_INDENT_2)", "version": "3.x"},
       "payload": {"sha256": "…", "size": 8123}            // bytes handed to the staging writer
     }
   ],
   "outputs": [                                   // filled when publication stages artifacts
     {"key": "<bundle>/model3d-clips/0-7.anim", "role": "data", "size": 8123, "sha256": "…",
-     "binding": "payload_identical", "sources": [0]},
+     "binding": "payload_identical", "sources": [0], "inputs": [], "digest_origin": null},
     {"key": "<bundle>/fbx/model.fbx", "role": "data", "size": 1, "sha256": "…",
-     "binding": "bytes_only", "digest_origin": "post_write_read", "sources": []},
+     "binding": "bytes_only", "sources": [], "inputs": [], "digest_origin": "post_write_read"},
     {"key": "<bundle>/model.json", "role": "manifest", "size": 1, "sha256": "…",
-     "binding": "derived", "inputs": ["<bundle>/fbx/model.fbx"], "sources": []}
+     "binding": "derived", "sources": [], "inputs": ["<bundle>/fbx/model.fbx"],
+     "digest_origin": null},
+    {"key": "model3d-manifest/v1/index.json", "role": "index", "size": 1, "sha256": "…",
+     "binding": "derived", "sources": [], "inputs": [], "digest_origin": null}
   ],
   "writes": [                                    // one per upload() call
     {"order": 0, "target_digest": "…", "key": "…", "sha256": "…", "size": 8123,
@@ -216,54 +228,83 @@ Invariants the validator enforces (each is a test):
   writing call, in the same scope as the write (no recomputation from disk).
 - **I5** `native_json` and `payload` are distinct fields; the validator never
   claims they are equal. `transform` is mandatory.
-- **I6** `payload_identical` ⇒ exactly one source row and
-  `output.sha256 == objects[row].payload.sha256`. `bytes_only` ⇒ no sources and a
-  `digest_origin` of `post_write_read`. `derived` ⇒ no object sources.
+- **I6** `payload_identical` ⇒ exactly one source row, `output.sha256 ==
+  objects[row].payload.sha256` and `output.key == objects[row].path` (a row is
+  bound to the file it produced, not merely to equal bytes). `bytes_only` ⇒ no
+  sources and a `digest_origin` of `post_write_read`. `derived` ⇒ no object
+  sources. A `data` output is never `derived`; a `manifest` or `index` output
+  always is.
 - **I7** Output keys unique (also case-folded, as publication does).
 - **I8** `coverage.proven` must be `false`; a document with `true` is invalid.
 - **I9** `evidence_sha256 = sha256(canonical bytes)`, computed by the consumer.
 - **I10** Last-writer-wins: a later write to the same output path supersedes the
   earlier object row (mirrors the fact filtering at `unity_objects.py:801-808`).
+- **I11** At most one `index` output, and it is `derived`. Its `inputs` stay empty
+  because the full-history index also depends on the historical inventory, which
+  the evidence does not record (a fixed `limits` entry says so).
+- **I12** An object row's `class_id` and `unity_type` must be one of the
+  evidence-eligible pairs: 1 `GameObject`, 21 `Material`, 74 `AnimationClip`,
+  90 `Avatar`.
 
 ### 4.4 Capture sites
 
-- **Snapshot / entries** — at the opt-in load in `_extract_bundle_files_sync`
-  (`sync_worker.py:665`), replacing only the construction of the environment;
-  `UnityRsEnvironment(snapshot.studio)` keeps every downstream call unchanged.
-- **Object rows + payload digest** — at the two serialization sites. Both must be
-  changed to *serialize once and write those bytes*: non-container clips
-  (`_prepare_animation_clip_exports` → `_PreparedAnimationClip.payload` →
-  `:398`) already do; container clips and other typetree objects re-serialize in
-  `_extract_unknown_object` (`:605`), so that function must take or return the
-  payload it hashes. The `native_json` digest is taken from the raw bytes returned
-  by `read_type_tree_json` before `orjson.loads` (`unity_rs_adapter.py:544`);
-  `UnityRsObject.read_typetree()` returns only the parsed dict today, so the
-  adapter needs an opt-in variant that also returns that digest.
-- **Rows are recorded after the write succeeds**, with the same rollback rule as
-  `_write_non_container_animation_clips` (`:433-435`).
-- **Output rows** — in `model3d_publication` right after `_make_artifact`
-  (`:416`) and for the manifest and index payloads, so the digests come from the
-  exact `_Artifact` objects that will be staged. The staged `intent.json` already
-  records `{role,key,size,sha256}` per artifact (`:126-136`); the evidence output
-  rows must equal those.
+- **Snapshot / entries** — `extract/model3d_snapshot.py::acquire_bundle_snapshot`,
+  called from `_extract_bundle_files_sync` only when `collect_model3d_evidence` is
+  set (which also requires `collect_model3d_facts`). It does one pinned read,
+  checks the UnityFS header against `len(data)` (`net/integrity.py` now exposes
+  `validate_unityfs_header`), hashes, calls `unity_rs_adapter.load_bundle_snapshot`
+  and refuses a loader that reports another digest or size. Any failure raises
+  `Model3DEvidenceError`; there is no path-loader fallback. The loader record is
+  validated here, before extraction writes anything. The returned
+  `UnityRsEnvironment` replaces the one `_load_unity_bundle` would have built, so
+  every downstream call is unchanged.
+- **Payload and native digests, at the write** — `_extract_unknown_object` keeps one
+  `payload` object, writes it, and takes `Digest.of(payload)` in the same scope;
+  non-container clips digest `_PreparedAnimationClip.payload`, the object the staged
+  file was written from. The native digest comes from
+  `UnityRsObject.read_typetree_with_digest()`, which digests the UTF-8 of the JSON
+  text `read_type_tree_json` returned (the binding returns `str`) before
+  `orjson.loads`. A container clip is read once in preflight and its digest travels
+  with the tree. Digests, not bytes, are kept, so a large payload need not stay alive.
+  Only `AnimationClip`, `GameObject`, `Material` and `Avatar` (`EVIDENCE_FACT_TYPES`)
+  are captured; an eligible object that was not fully observed raises.
+- **Rows follow the facts** — the worker returns a picklable `ExtractionCapture`
+  (snapshot, entries, captures keyed by output path). After `extract_asset_bundle`
+  has filtered the facts to the files that survived cleanup,
+  `_finalize_model3d_evidence` builds the `EvidenceCollector` with one row per
+  surviving eligible fact and refuses a fact whose capture is missing or names
+  another object or type. A later writer, a cleanup or the FBX export therefore
+  cannot leave a row describing bytes that are gone (I10).
+- **Output rows** — data files are recorded by the producer (4.6), which knows each
+  file's binding; manifests and the index are recorded by
+  `model3d_publication._bind_evidence_outputs` from the very `_Artifact` objects that
+  will be staged, before anything is staged. Its inputs for a manifest are the keys of
+  the files the manifest references. The staged `intent.json` already records
+  `{role,key,size,sha256}` per artifact (`:126-136`); the evidence rows equal those.
 - **Writes** — see 4.5.
 
 ### 4.5 Writer-boundary verification
 
-`_upload_callback` (`model3d_pipeline.py:1305`) is the last point where the exact
-`payload` object is known. When evidence is on it is wrapped by a verifier that,
-for every `(target_digest, key, payload)`:
+`publish_model3d_transaction(..., evidence=collector)` wraps its `upload` callable in
+`VerifyingUpload` once the artifacts are final and before anything is staged. The
+callable the pipeline passes (`_upload_callback`) is therefore wrapped without being
+changed. The bytes it sees are the ones re-read from the staged files, so the check
+also covers staging→upload. For every `(target_digest, key, payload)`:
 
-1. rejects a non-`bytes` payload (same rule as `model3d_rclone.py:786`);
-2. computes `sha256(payload)` and `len(payload)` on that object;
-3. requires exactly one output row for `key` with equal digest and size, else
-   raises `Model3DEvidenceError` **before** calling `_write_payload_to_target`;
-4. calls the writer with the same object, then appends a `writes` row
-   (`returned` or `raised`).
+1. rejects a non-`bytes` payload and a malformed target digest;
+2. requires exactly one output row for `key` with equal digest and size, else raises
+   `Model3DEvidenceError` **before** calling the writer;
+3. calls the writer with the same object and appends a `writes` row (`returned`, or
+   `raised` when it raised);
+4. treats any non-`None` return (an awaitable included) as a failed write: it is
+   receipted as `raised` and `Model3DEvidenceError` is raised.
 
-`bytes` is immutable, so hash-then-pass on one object has no TOCTOU. A receipt
-means "these bytes were handed to this target's writer", not that the remote now
-holds them.
+Before staging, `_bind_evidence_outputs` also requires the recorded data keys to equal
+the data artifacts exactly and every recorded digest to match the staged bytes, so a
+mismatch leaves no stage and no state change. A collector describes one attempt and
+cannot be reused. `bytes` is immutable, so hash-then-pass on one object has no TOCTOU.
+A receipt means "these bytes were handed to this target's writer", not that the
+remote now holds them. Legacy (non-model3d) uploads in the same attempt are outside it.
 
 ### 4.6 Producer reread (H5)
 
@@ -273,6 +314,16 @@ read, then require `sha256(read) == recorded payload/output digest` and equal
 size; otherwise raise. Replacement with different content, in-place modification,
 truncation and symlink swaps all fail the digest or the open. Replacement with
 identical bytes passes and is harmless by construction.
+
+Implemented in `model3d_producer._read_evidenced_bytes`: an object-backed file is read
+through `read_pinned_file` with the digest recorded when it was written (an object fact
+without a row is refused); the FBX model and its textures have no earlier digest and are
+recorded as `bytes_only` with `post_write_read`. Output rows are recorded only once the
+candidate's `files` are assembled, so they equal the files published. Facts carrying an
+unfinalized capture are refused. Only the rows whose file is published are read back: an
+object row without a `payload_identical` output (a Material, GameObject or Avatar when no
+FBX was written) is digested at write time and never re-read, which the eleventh `limits`
+entry states.
 
 Alternative considered: skip the reread and build `BundlePublication.files` from
 the in-memory payloads. Rejected for v1: it changes the producer's contract and
@@ -315,6 +366,10 @@ Carried verbatim into `limits` in every document:
 - Budget figures are logical reservations, not process memory.
 - A `writes` receipt is not remote durability.
 - `bytes_only` artifacts have no object binding and a post-hoc digest.
+- A derived output's inputs name only outputs of this attempt; the full-history index also
+  depends on the historical inventory, which is not recorded here.
+- An object row with no `payload_identical` output was digested when it was written and is
+  not read back at publication.
 
 ## 6. Acceptance tests (mutation-style)
 
@@ -330,27 +385,47 @@ Each must fail when the corresponding guard is removed:
 5. Make `upload()` receive different bytes than evidenced → verifier raises before
    the writer runs.
 6. Container clip: the bytes hashed are the bytes written (no second
-   serialization).
+   serialization). A second `orjson.dumps` would be byte-identical, so the test
+   compares object identity (`is`) between what was digested and what was written.
 7. Overwrite of an output path by a later object supersedes the earlier row (I10).
-8. Opt-in off: extraction outputs and facts identical to `main` (golden compare);
-   the snapshot loader is never called.
+8. Opt-in off: the legacy serialization is pinned byte for byte, the snapshot
+   loader is never called, `read_typetree_with_digest` is never called, and the
+   files, facts and exported paths equal those of an evidence-on run.
 9. `coverage.proven=true` document is rejected by the validator; the pipeline
    still raises `Model3DPipelineError` for unproven coverage with evidence present.
 10. Real local JP bundles (skipped when absent, like the PR #98 samples): for every
     row `entry_ordinal_for_file(file_index)` is set and `snapshot.sha256` equals
-    the file's SHA-256.
+    the file's SHA-256. **Not implemented: it needs the slice 1 binding.**
+
+Tests 1–2 and 9 (validator) are in `tests/model3d_evidence_test.py`; 3–4 in
+`tests/model3d_evidence_producer_test.py` and `tests/model3d_evidence_extraction_test.py`;
+5 in `tests/model3d_evidence_publication_test.py` and `tests/model3d_pipeline_test.py`;
+6–8 and the pipeline half of 9 in `tests/model3d_evidence_extraction_test.py`. The
+adapter's conversion of a snapshot and the TypeTree digest are in
+`tests/model3d_evidence_adapter_test.py`. The loader in all of them is a stand-in for
+the binding, so none exercises the real one.
 
 ## 7. Rollout slices
 
 1. **unity-rs**: Python binding (§4.1), version `0.8.0` by the maintainer. Independent.
+   **Not started.** `unity_rs_adapter.load_bundle_snapshot` is written against the
+   placeholder names of §4.1 (`unity_rs.UnityFsSnapshot.load`, `.studio`, `.sha256`,
+   `.size`, `.entries`, `.budget`, `.usage`) and raises while the installed unity-rs
+   has no such class; adjust that one function when the real surface exists.
 2. **updater / pure**: `updater/model3d_evidence.py` (dataclasses, canonical JSON,
-   validator, pinned-read helper, verifier) with tests on fakes. No wiring.
+   validator, pinned-read helper, verifier) with tests on fakes. **Done.**
 3. **updater / extraction seam**: opt-in capture in `unity_objects.py` /
-   `sync_worker.py` (serialize-once), offline harness over the local cache.
-4. **updater / publication seam**: output rows and writer verifier, producer
-   verified reread. Still behind the flag and the default-off publication switch.
+   `sync_worker.py` / `extract/bundle.py` and the snapshot acquisition. **Done**,
+   reachable only through `collect_model3d_evidence=True`. The offline harness over
+   the local cache is not written: it needs slice 1.
+4. **updater / publication seam**: output rows and writer verifier
+   (`publish_model3d_transaction(..., evidence=)`, plumbed through
+   `model3d_pipeline.publish_model3d_candidate` / `upload_model3d_artifact`), producer
+   verified reread. **Done**, no live caller passes `evidence`.
 5. Separate decisions: `download_stream` origin; binding `evidence_sha256` into
-   `intent.json`; live-pipeline failure policy; A2 (Rust-side read).
+   `intent.json`; live-pipeline failure policy and the configuration switch that
+   would pass the opt-in from `extract_single_bundle`; where the document is stored;
+   A2 (Rust-side read).
 
 ## 8. Open questions
 

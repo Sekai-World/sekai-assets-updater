@@ -17,6 +17,13 @@ import orjson
 import unity_rs
 from PIL import Image
 
+from updater.model3d_evidence import (
+    ENTRY_RESOURCE,
+    ENTRY_SERIALIZED_FILE,
+    Digest,
+    EntryRecord,
+)
+
 # Unity's stable built-in class IDs.  Custom MonoBehaviours all use 114 and
 # are distinguished by their MonoScript class name in their TypeTree.
 CLASS_ID_NAMES = {
@@ -540,12 +547,25 @@ class UnityRsObject:
             source_path=self.source_path,
         )
 
-    def read_typetree(self) -> dict[str, Any]:
+    def _read_typetree_json(self) -> tuple[dict[str, Any], str | bytes]:
         raw = self._environment.studio.read_type_tree_json(self.file_index, self.path_id)
         tree = orjson.loads(raw)
         if not isinstance(tree, dict):
             raise UnsupportedUnityObjectError(f"TypeTree for {self.path_id} is not an object")
-        return tree
+        return tree, raw
+
+    def read_typetree(self) -> dict[str, Any]:
+        return self._read_typetree_json()[0]
+
+    def read_typetree_with_digest(self) -> tuple[dict[str, Any], Digest]:
+        """Read the TypeTree and digest the JSON text the binding returned.
+
+        The digest covers the UTF-8 bytes of that text before ``orjson`` parses it, so it
+        names the native JSON, not any later serialization of the parsed tree.
+        """
+
+        tree, raw = self._read_typetree_json()
+        return tree, Digest.of(raw.encode("utf-8") if isinstance(raw, str) else bytes(raw))
 
     def read(self) -> Any:
         if self._read_cache is not _UNREAD:
@@ -688,6 +708,84 @@ def load_bundle(
         return UnityRsEnvironment(studio)
     except Exception as exc:
         raise UnityRsLoadError(f"failed to load Unity bundle {path_or_bytes!s}: {exc}") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedBundleSnapshot:
+    """A bundle loaded from owned, digest-verified bytes, with the loader's own provenance."""
+
+    environment: UnityRsEnvironment
+    sha256: str
+    size: int
+    entries: tuple[EntryRecord, ...]
+    loader_name: str
+    loader_version: str
+    budget: dict[str, int]
+    usage: dict[str, int]
+
+
+def _entry_record(index: int, entry: Any) -> EntryRecord:
+    kind = entry.kind
+    if kind not in {ENTRY_SERIALIZED_FILE, ENTRY_RESOURCE}:
+        raise UnityRsLoadError(f"snapshot entry {index} has an unknown kind {kind!r}")
+    return EntryRecord(
+        entry_ordinal=entry.entry_ordinal,
+        entry_size=entry.entry_size,
+        kind=kind,
+        file_index=entry.file_index,
+        resource_index=entry.resource_index,
+    )
+
+
+def load_bundle_snapshot(
+    data: bytes,
+    expected_sha256: str,
+    unity_version: str | None,
+    *,
+    label: str,
+) -> LoadedBundleSnapshot:
+    """Load ``data`` through unity-rs' bounded, digest-verified snapshot loader.
+
+    This needs the ``UnityFsSnapshot`` Python binding described in
+    ``docs/MODEL3D_EVIDENCE_PATH_DESIGN.md`` (slice 1). Until a unity-rs release provides it the
+    function raises instead of falling back to the path loader, because a fallback would give
+    extraction outputs without the evidence the caller asked for.
+    """
+
+    if not isinstance(unity_version, str) or not unity_version.strip():
+        raise UnityRsLoadError("unity-rs snapshot loading requires UNITY_VERSION")
+    loader_version = adapter_version()
+    if not loader_version:
+        raise UnityRsLoadError("the installed unity-rs does not report its version")
+    snapshot_type = getattr(unity_rs, "UnityFsSnapshot", None)
+    if snapshot_type is None:
+        raise UnityRsLoadError(
+            "the installed unity-rs has no UnityFsSnapshot binding; the model3d evidence path "
+            "needs a release that provides it"
+        )
+    try:
+        snapshot = snapshot_type.load(
+            data,
+            bytes.fromhex(expected_sha256),
+            unity_version=unity_version,
+            label=label,
+        )
+        return LoadedBundleSnapshot(
+            environment=UnityRsEnvironment(snapshot.studio),
+            sha256=bytes(snapshot.sha256).hex(),
+            size=snapshot.size,
+            entries=tuple(
+                _entry_record(index, item) for index, item in enumerate(snapshot.entries)
+            ),
+            loader_name="unity-rs.UnityFsSnapshot.load",
+            loader_version=loader_version,
+            budget=dict(snapshot.budget),
+            usage=dict(snapshot.usage),
+        )
+    except UnityRsAdapterError:
+        raise
+    except Exception as exc:
+        raise UnityRsLoadError(f"failed to load Unity bundle snapshot {label}: {exc}") from exc
 
 
 def load_collection(

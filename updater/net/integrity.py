@@ -21,10 +21,18 @@ _UNITYFS_FIELD_LIMIT = 1024
 _UNITYFS_FIXED_HEADER_SIZE = 8 + 4 + 8 + 8 + 8 + 4 + 4 + 4
 
 
+UNITYFS_HEADER_READ_BYTES = _UNITYFS_FIXED_HEADER_SIZE + 2 * _UNITYFS_FIELD_LIMIT
+
+
 def validate_unityfs_bundle(path: Path, stored_bytes: int) -> None:
     """Validate the bounded UnityFS header and its declared file offsets."""
     with path.open("rb") as stream:
-        header = stream.read(_UNITYFS_FIXED_HEADER_SIZE + 2 * _UNITYFS_FIELD_LIMIT)
+        header = stream.read(UNITYFS_HEADER_READ_BYTES)
+    validate_unityfs_header(header, stored_bytes)
+
+
+def validate_unityfs_header(header: bytes, stored_bytes: int) -> None:
+    """Validate the leading bytes of a UnityFS bundle against its total stored size."""
     if len(header) < len(_UNITYFS_SIGNATURE) or not header.startswith(_UNITYFS_SIGNATURE):
         raise DownloadIntegrityError("stored bundle does not begin with UnityFS")
 

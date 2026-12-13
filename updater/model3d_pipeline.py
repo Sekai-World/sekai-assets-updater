@@ -27,6 +27,7 @@ from typing import Any, Callable, Iterator, TypeVar, cast
 
 from anyio import Path as AnyPath
 
+from updater.model3d_evidence import EvidenceCollector
 from updater.model3d_manifest import (
     MANIFEST_REGIONS,
     MODEL_BUNDLE_INDEX_PATH,
@@ -1543,7 +1544,11 @@ def _generated_at() -> str:
     return datetime.now(UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _publish_sync(config: object, candidate: BundlePublication) -> PublicationResult:
+def _publish_sync(
+    config: object,
+    candidate: BundlePublication,
+    evidence: EvidenceCollector | None = None,
+) -> PublicationResult:
     context = _context(config)
     with context.store.publication_lease():
         if _read_rclone_dirty_marker(context) is not None:
@@ -1560,7 +1565,7 @@ def _publish_sync(config: object, candidate: BundlePublication) -> PublicationRe
         )
         try:
             result = _publish_candidate_in_context(
-                context, candidate, transaction_id=transaction_id
+                context, candidate, transaction_id=transaction_id, evidence=evidence
             )
         except BaseException:
             raise
@@ -1575,6 +1580,7 @@ def _publish_candidate_in_context(
     candidate: BundlePublication,
     *,
     transaction_id: str | None = None,
+    evidence: EvidenceCollector | None = None,
 ) -> PublicationResult:
     return publish_model3d_transaction(
         context.store,
@@ -1585,17 +1591,20 @@ def _publish_candidate_in_context(
         target_digests=context.targets,
         upload=_upload_callback(context),
         authorized=True,
+        evidence=evidence,
     )
 
 
 async def publish_model3d_candidate(
-    config: object, candidate: BundlePublication
+    config: object,
+    candidate: BundlePublication,
+    evidence: EvidenceCollector | None = None,
 ) -> PublicationResult:
     """Publish one producer candidate without blocking the pipeline event loop."""
 
     if not model3d_publication_enabled(config):
         raise Model3DPipelineError("model3d publication is not enabled")
-    return await _run_serialized_thread(_publish_sync, config, candidate)
+    return await _run_serialized_thread(_publish_sync, config, candidate, evidence)
 
 
 def _retained_inventory_keys(
@@ -1748,6 +1757,7 @@ def _upload_legacy_and_publish_sync(
     extracted_root: str,
     exported_paths: list[Any],
     candidate: BundlePublication | None,
+    evidence: EvidenceCollector | None = None,
 ) -> PublicationResult | None:
     context = _context(config)
     with context.store.publication_lease():
@@ -1787,7 +1797,7 @@ def _upload_legacy_and_publish_sync(
                 result = None
             else:
                 result = _publish_candidate_in_context(
-                    context, candidate, transaction_id=transaction_id
+                    context, candidate, transaction_id=transaction_id, evidence=evidence
                 )
         except BaseException:
             # An exception can follow a remote partial write. Keep the durable
@@ -1804,8 +1814,13 @@ async def upload_model3d_artifact(
     extracted_root: str,
     exported_paths: list[Any],
     candidate: BundlePublication | None,
+    evidence: EvidenceCollector | None = None,
 ) -> PublicationResult | None:
-    """Lease preflight, pinned legacy writes, and candidate commit as one attempt."""
+    """Lease preflight, pinned legacy writes, and candidate commit as one attempt.
+
+    ``evidence`` only covers the candidate's artifacts and their writes; the legacy uploads in
+    the same attempt are outside it.
+    """
 
     if not model3d_publication_enabled(config):
         raise Model3DPipelineError("model3d publication is not enabled")
@@ -1815,6 +1830,7 @@ async def upload_model3d_artifact(
         extracted_root,
         exported_paths,
         candidate,
+        evidence,
     )
 
 

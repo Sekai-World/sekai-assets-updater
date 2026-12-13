@@ -25,6 +25,18 @@ from updater import model3d_rclone as model3d_rclone_module
 from updater.cli import configuration, entry, runner
 from updater.extract.sync_worker import FbxExportFact, Model3DExtractionFacts
 from updater.extract.unity_objects import AnimationClipCoverage, UnityObjectFact
+from updater.model3d_evidence import (
+    BINDING_BYTES_ONLY,
+    DIGEST_ORIGIN_POST_WRITE_READ,
+    ENTRY_SERIALIZED_FILE,
+    ORIGIN_EXTRACTION_READ,
+    ROLE_DATA,
+    EntryRecord,
+    EvidenceCollector,
+    FileObservation,
+    Model3DEvidenceError,
+    SnapshotRecord,
+)
 from updater.model3d_manifest import MODEL_BUNDLE_INDEX_PATH, UNITY_TYPETREE_FORMAT
 from updater.model3d_pipeline import (
     Model3DPipelineError,
@@ -1869,3 +1881,83 @@ except StateLockError:
 
     assert remote[shared_key] == candidate.files["fbx/model.fbx"]
     assert events == ["legacy-upload-complete", "candidate-write"]
+
+
+def _evidence_for(candidate: BundlePublication, bundle_path: str) -> EvidenceCollector:
+    evidence = EvidenceCollector(
+        SnapshotRecord(
+            sha256="a" * 64,
+            size=10,
+            origin=ORIGIN_EXTRACTION_READ,
+            observation=FileObservation(10, 1, 2, 3),
+            loader_name="unity-rs.load_unityfs_v8_snapshot",
+            loader_version="0.8.0",
+            budget={"maximum_total_objects": 1},
+            usage={"objects": 1},
+            unity_version="fixture-version",
+        ),
+        [EntryRecord(0, 5, ENTRY_SERIALIZED_FILE, file_index=0)],
+    )
+    for relative, payload in candidate.files.items():
+        evidence.record_output(
+            key=f"{bundle_path}/{relative}",
+            role=ROLE_DATA,
+            payload=payload,
+            binding=BINDING_BYTES_ONLY,
+            digest_origin=DIGEST_ORIGIN_POST_WRITE_READ,
+        )
+    return evidence
+
+
+def test_publish_candidate_with_evidence_receipts_every_target_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config(tmp_path)
+    root = tmp_path / "extracted"
+    root.mkdir()
+    candidate, _exported = _candidate(root, _MODEL)
+    _targets, target_digests = _resolve_targets(config)
+    writes: list[tuple[str, str, bytes]] = []
+
+    def record_write(target, key: str, payload: bytes) -> None:
+        writes.append((target.digest, key, payload))
+
+    monkeypatch.setattr("updater.model3d_pipeline._write_payload_to_target", record_write)
+    evidence = _evidence_for(candidate, _MODEL)
+
+    asyncio.run(publish_model3d_candidate(config, candidate, evidence))
+
+    document = evidence.to_document()
+    assert [(item["target_digest"], item["key"]) for item in document["writes"]] == [
+        (digest, key) for digest, key, _payload in writes
+    ]
+    assert {item["target_digest"] for item in document["writes"]} == set(target_digests)
+    assert {item["outcome"] for item in document["writes"]} == {"returned"}
+    assert MODEL_BUNDLE_INDEX_PATH in {item["key"] for item in document["outputs"]}
+
+
+def test_publish_candidate_with_inconsistent_evidence_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config(tmp_path)
+    root = tmp_path / "extracted"
+    root.mkdir()
+    candidate, _exported = _candidate(root, _MODEL)
+    writes: list[str] = []
+    monkeypatch.setattr(
+        "updater.model3d_pipeline._write_payload_to_target",
+        lambda _target, key, _payload: writes.append(key),
+    )
+    evidence = _evidence_for(candidate, _MODEL)
+    other = BundlePublication(
+        bundle_path=candidate.bundle_path,
+        manifest=candidate.manifest,
+        files={**candidate.files, "fbx/model.fbx": b"tampered-model-bytes"},
+        include_model=candidate.include_model,
+        animation_clips=candidate.animation_clips,
+    )
+
+    with pytest.raises(Model3DEvidenceError, match="differ from the recorded evidence"):
+        asyncio.run(publish_model3d_candidate(config, other, evidence))
+
+    assert writes == []
